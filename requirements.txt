@@ -5,6 +5,10 @@ urllib3==2.8.0
 beautifulsoup4==4.15.0
 lxml==6.1.3
 websocket-client==1.9.2
+psutil==7.2.2
 
 # Solo para compilar el .exe con build_exe.bat
 pyinstaller==6.22.3
+
+# Solo para desarrollo: tests (python -m pytest)
+pytest==9.2.0

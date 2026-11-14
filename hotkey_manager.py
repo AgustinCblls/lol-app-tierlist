@@ -1,20 +1,15 @@
-import os
-import sys
-import json
 import ctypes
+import logging
 from ctypes import wintypes
 import threading
 from typing import Callable, Tuple, Optional
 
+from config import get_setting, set_setting
+
+log = logging.getLogger(__name__)
+
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
-
-def get_config_dir() -> str:
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
-
-CONFIG_PATH = os.path.join(get_config_dir(), "config.json")
 
 # Constantes Win32
 MOD_ALT = 0x0001
@@ -94,28 +89,12 @@ class GlobalHotkeyManager:
         self.ready_event.wait(timeout=2.0)
 
     def _load_saved_hotkey(self) -> str:
-        """Carga la tecla guardada en config.json o usa 'ctrl+x'."""
-        if os.path.exists(CONFIG_PATH):
-            try:
-                with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                    return cfg.get("hotkey", self.DEFAULT_HOTKEY)
-            except Exception:
-                pass
-        return self.DEFAULT_HOTKEY
+        """Carga la tecla guardada en config.json o usa la predeterminada."""
+        return get_setting("hotkey") or self.DEFAULT_HOTKEY
 
     def save_hotkey(self, combo_str: str):
         """Persiste la tecla elegida en config.json."""
-        try:
-            cfg = {}
-            if os.path.exists(CONFIG_PATH):
-                with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-            cfg["hotkey"] = combo_str
-            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, indent=2)
-        except Exception as e:
-            print(f"[!] Error guardando config.json: {e}")
+        set_setting("hotkey", combo_str)
 
     def set_hotkey(self, combo_str: str) -> bool:
         """
@@ -125,7 +104,7 @@ class GlobalHotkeyManager:
         """
         mods, vk = parse_combo(combo_str)
         if not vk:
-            print(f"[!] Tecla inválida o no soportada: {combo_str}")
+            log.warning(f"Tecla inválida o no soportada: {combo_str}")
             return False
         if not self.thread_id:
             return False
@@ -139,11 +118,11 @@ class GlobalHotkeyManager:
             ok = self._reload_done.wait(timeout=2.0) and self._reload_ok
 
         if not ok:
-            print(f"[!] No se pudo registrar {combo_str.upper()} (¿ya la usa otra aplicación?). Se mantiene {self.current_hotkey.upper()}.")
+            log.warning(f"No se pudo registrar {combo_str.upper()} (¿ya la usa otra aplicación?). Se mantiene {self.current_hotkey.upper()}.")
             return False
 
         self.save_hotkey(combo_str)
-        print(f"[+] Atajo global actualizado: {combo_str.upper()} (Vanguard-Safe Win32 Event)")
+        log.info(f"Atajo global actualizado: {combo_str.upper()} (Vanguard-Safe Win32 Event)")
         return True
 
     def get_current_hotkey(self) -> str:
@@ -156,9 +135,9 @@ class GlobalHotkeyManager:
         # Registrar atajo inicial
         success = user32.RegisterHotKey(None, HOTKEY_ID, self.modifiers, self.vk)
         if success:
-            print(f"[+] Atajo global activo vía RegisterHotKey (Win32 Event): {self.current_hotkey.upper()}")
+            log.info(f"Atajo global activo vía RegisterHotKey (Win32 Event): {self.current_hotkey.upper()}")
         else:
-            print(f"[!] Advertencia: No se pudo registrar {self.current_hotkey.upper()} vía RegisterHotKey (¿ya en uso?).")
+            log.warning(f"Advertencia: No se pudo registrar {self.current_hotkey.upper()} vía RegisterHotKey (¿ya en uso?).")
 
         self.ready_event.set()
 
@@ -169,7 +148,7 @@ class GlobalHotkeyManager:
                 try:
                     self.callback()
                 except Exception as e:
-                    print(f"[!] Error ejecutando callback de atajo: {e}")
+                    log.warning(f"Error ejecutando callback de atajo: {e}")
             elif msg.message == WM_RELOAD_HOTKEY and self._pending_hotkey:
                 combo_str, mods, vk = self._pending_hotkey
                 user32.UnregisterHotKey(None, HOTKEY_ID)

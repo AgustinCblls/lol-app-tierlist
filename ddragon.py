@@ -6,6 +6,7 @@ Se guardan en %APPDATA%\\LoLCompanion\\ddragon (un archivo por parche) y se actu
 plano cuando sale un parche nuevo, así la app no depende de los datos con los que se compiló.
 Sin conexión usa lo último guardado o, la primera vez, el catálogo de campeones empaquetado.
 """
+import logging
 import os
 import re
 import sys
@@ -13,6 +14,8 @@ import json
 import threading
 import requests
 from typing import Any, Dict, Optional, Tuple
+
+log = logging.getLogger(__name__)
 
 DDRAGON_URL = "https://ddragon.leagueoflegends.com"
 CDRAGON_PERKS_URL = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/perks.json"
@@ -75,6 +78,7 @@ class DataDragon:
             "runes": {int(k): v for k, v in data.get("runes", {}).items()},
             "spells": {int(k): v for k, v in data.get("spells", {}).items()},
             "shards": {int(k): v for k, v in data.get("shards", {}).items()},
+            "items": {int(k): v for k, v in data.get("items", {}).items()},
         }
 
     def _load_from_disk(self):
@@ -98,19 +102,21 @@ class DataDragon:
             self._set_data({"champions": {k: {"id": folders.get(k, ""), "name": v, "tags": [], "info": {}}
                                           for k, v in names.items()}})
         except (OSError, ValueError) as e:
-            print(f"[!] No se pudo cargar el catálogo de campeones empaquetado: {e}")
+            log.warning(f"No se pudo cargar el catálogo de campeones empaquetado: {e}")
 
     def refresh(self) -> bool:
         """Descarga los datos del último parche si cambió. Devuelve True si los datos quedan al día."""
         with self._refresh_lock:
             try:
                 latest = requests.get(f"{DDRAGON_URL}/api/versions.json", timeout=5).json()[0]
-                if latest == self._data["version"]:
+                # Las cachés antiguas no traen objetos: en ese caso se vuelve a descargar el parche
+                if latest == self._data["version"] and self._data["items"]:
                     return True
                 cdn = f"{DDRAGON_URL}/cdn/{latest}/data/en_US"
                 champions = requests.get(f"{cdn}/champion.json", timeout=10).json()["data"]
                 styles = requests.get(f"{cdn}/runesReforged.json", timeout=10).json()
                 spells = requests.get(f"{cdn}/summoner.json", timeout=10).json()["data"]
+                items = requests.get(f"{cdn}/item.json", timeout=10).json()["data"]
 
                 data = {
                     "version": latest,
@@ -120,6 +126,10 @@ class DataDragon:
                     "runes": {},
                     "spells": {s["key"]: {"id": s["id"], "name": s["name"]} for s in spells.values()},
                     "shards": self._fetch_shards(),
+                    "items": {k: {"name": i.get("name", ""),
+                                  "purchasable": bool(i.get("gold", {}).get("purchasable", False)),
+                                  "sr": bool(i.get("maps", {}).get("11", False))}
+                              for k, i in items.items() if k.isdigit()},
                 }
                 for style in styles:
                     data["styles"][style["id"]] = {"name": style["name"], "icon": style["icon"]}
@@ -127,12 +137,12 @@ class DataDragon:
                         for rune in slot.get("runes", []):
                             data["runes"][rune["id"]] = {"style": style["id"], "name": rune["name"], "icon": rune["icon"]}
             except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as e:
-                print(f"[!] No se pudieron actualizar los datos de Data Dragon: {e}")
+                log.warning(f"No se pudieron actualizar los datos de Data Dragon: {e}")
                 return False
 
             self._save(data)
             self._set_data(data)
-            print(f"[+] Datos de Data Dragon actualizados al parche {latest}")
+            log.info(f"Datos de Data Dragon actualizados al parche {latest}")
             return True
 
     @staticmethod
@@ -144,7 +154,7 @@ class DataDragon:
                               "icon": CDRAGON_ASSETS_URL + p["iconPath"].replace("/lol-game-data/assets/", "").lower()}
                     for p in perks if 5000 <= p.get("id", 0) < 6000 and p.get("iconPath")}
         except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as e:
-            print(f"[!] No se pudieron cargar los fragmentos de runas desde CommunityDragon: {e}")
+            log.warning(f"No se pudieron cargar los fragmentos de runas desde CommunityDragon: {e}")
             return {}
 
     def _save(self, data: Dict[str, Any]):
@@ -158,7 +168,7 @@ class DataDragon:
                 if name != current and name.endswith(".json") and _version_key(name[:-5]):
                     os.remove(os.path.join(self.cache_dir, name))
         except OSError as e:
-            print(f"[!] No se pudo guardar la caché de Data Dragon: {e}")
+            log.warning(f"No se pudo guardar la caché de Data Dragon: {e}")
 
     # ------------------------------------------------------------- consultas
 
@@ -224,6 +234,23 @@ class DataDragon:
     def style_icon_url(self, style_id: Any) -> Optional[str]:
         style = self._data["styles"].get(_to_int(style_id))
         return f"{DDRAGON_URL}/cdn/img/{style['icon']}" if style else None
+
+    def has_item_data(self) -> bool:
+        return bool(self._data["items"])
+
+    def item_available(self, item_id: Any) -> bool:
+        """
+        True si el objeto existe y se puede comprar en la Grieta del Invocador en el parche actual.
+        Sin catálogo de objetos (sin conexión la primera vez) no se descarta nada.
+        """
+        if not self._data["items"]:
+            return True
+        item = self._data["items"].get(_to_int(item_id))
+        return bool(item and item["purchasable"] and item["sr"])
+
+    def item_name(self, item_id: Any) -> Optional[str]:
+        item = self._data["items"].get(_to_int(item_id))
+        return item["name"] if item else None
 
     def spell_key_name(self, spell_key: Any) -> Optional[str]:
         """Identificador interno del hechizo (4 -> 'SummonerFlash'), usado en las URLs de iconos."""

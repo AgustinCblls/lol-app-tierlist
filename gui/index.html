@@ -4,7 +4,14 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>LoL Companion - Lolalytics & LCU</title>
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="css/base.css">
+    <link rel="stylesheet" href="css/tierlist.css">
+    <link rel="stylesheet" href="css/builds.css">
+    <link rel="stylesheet" href="css/scout.css">
+    <link rel="stylesheet" href="css/matchups.css">
+    <link rel="stylesheet" href="css/team-balance.css">
+    <link rel="stylesheet" href="css/profile.css">
+    <link rel="stylesheet" href="css/postgame.css">
 </head>
 <body>
     <!-- Encabezado Superior -->
@@ -416,6 +423,13 @@
     </main>
     </div> <!-- fin .app-body-wrapper -->
 
-    <script src="app.js"></script>
+    <!-- Scripts clásicos (no módulos): comparten estado global y se cargan en este orden -->
+    <script src="js/core.js"></script>
+    <script src="js/tierlist.js"></script>
+    <script src="js/builds.js"></script>
+    <script src="js/lobby.js"></script>
+    <script src="js/matchups.js"></script>
+    <script src="js/profile.js"></script>
+    <script src="js/postgame.js"></script>
 </body>
 </html>

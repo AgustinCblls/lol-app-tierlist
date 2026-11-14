@@ -1,0 +1,540 @@
+/* ========================================================
+   ESTILOS PERFIL DEL INVOCADOR E HISTORIAL ESTILO OP.GG
+   ======================================================== */
+.profile-header-bar {
+    background: #111827;
+    border: 1px solid #1f293d;
+    border-radius: 12px;
+    padding: 16px 20px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 16px;
+}
+
+.profile-user-info {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+}
+
+.profile-avatar-img {
+    width: 54px;
+    height: 54px;
+    border-radius: 50%;
+    border: 2px solid #38bdf8;
+    background: #0f172a;
+}
+
+.profile-level-badge {
+    background: #1e293b;
+    border: 1px solid #334155;
+    color: #94a3b8;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 10px;
+}
+
+.profile-filters-bar {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 16px;
+}
+
+.profile-filter-btn {
+    background: #151d2c;
+    border: 1px solid #233045;
+    color: #94a3b8;
+    padding: 6px 14px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s;
+}
+
+.profile-filter-btn:hover {
+    background: #1e293b;
+    color: #fff;
+    border-color: #38bdf8;
+}
+
+.profile-filter-btn.active {
+    background: #2563eb;
+    color: #fff;
+    border-color: #38bdf8;
+    box-shadow: 0 0 10px rgba(37, 99, 235, 0.4);
+}
+
+.profile-main-layout {
+    display: grid;
+    grid-template-columns: 250px minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+    min-width: 0;
+}
+
+.profile-left-col {
+    min-width: 0;
+}
+
+.profile-right-col {
+    min-width: 0;
+}
+
+.opgg-card {
+    background: #111827;
+    border: 1px solid #1f293d;
+    border-radius: 10px;
+    padding: 14px 16px;
+}
+
+.opgg-card-title {
+    font-size: 11px;
+    font-weight: 800;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-bottom: 10px;
+}
+
+/* Ranked Cards (SoloQ & Flex) */
+.ranked-tier-card {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    background: #0f172a;
+    border: 1px solid #1e293b;
+    padding: 10px 14px;
+    border-radius: 8px;
+}
+
+.ranked-tier-icon {
+    font-size: 28px;
+    width: 44px;
+    height: 44px;
+    background: #182234;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.ranked-tier-details {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.ranked-tier-name {
+    font-size: 14px;
+    font-weight: 800;
+    color: #f1f5f9;
+}
+
+.ranked-tier-lp {
+    font-size: 12px;
+    font-weight: 700;
+    color: #38bdf8;
+}
+
+.ranked-tier-wr {
+    font-size: 11px;
+    color: #94a3b8;
+}
+
+/* Most Played Champions List */
+.most-played-list {
+    display: flex;
+    flex-direction: column;
+}
+
+.most-played-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.most-played-item:last-child {
+    border-bottom: none;
+}
+
+.most-played-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.most-played-avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: 1px solid #334155;
+}
+
+.most-played-name {
+    font-size: 13px;
+    font-weight: 700;
+    color: #f1f5f9;
+}
+
+.most-played-cs {
+    font-size: 11px;
+    color: #94a3b8;
+}
+
+.most-played-right {
+    text-align: right;
+}
+
+.most-played-kda {
+    font-size: 12px;
+    font-weight: 700;
+    color: #e2e8f0;
+}
+
+.most-played-wr {
+    font-size: 11px;
+    font-weight: 700;
+}
+
+/* Recent Summary Header Card (Donut + Stats + Role Bars) */
+.recent-summary-card {
+    display: grid;
+    grid-template-columns: 125px 145px minmax(0, 1fr) 130px;
+    gap: 12px;
+    align-items: center;
+    padding: 14px 16px;
+    margin-bottom: 14px;
+    background: #111827;
+    min-width: 0;
+}
+
+.summary-donut-col {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.summary-donut-circle {
+    width: 60px;
+    height: 60px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    box-shadow: 0 0 10px rgba(0, 0, 0, 0.5);
+}
+
+.summary-donut-inner {
+    width: 46px;
+    height: 46px;
+    border-radius: 50%;
+    background: #111827;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 800;
+    color: #fff;
+}
+
+.summary-kda-col {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.summary-kda-numbers {
+    font-size: 11px;
+    color: #94a3b8;
+    font-weight: 600;
+}
+
+.summary-kda-ratio {
+    font-size: 16px;
+    font-weight: 800;
+    color: #f1f5f9;
+}
+
+.summary-pkill {
+    font-size: 11px;
+    color: #f43f5e;
+    font-weight: 700;
+}
+
+.summary-champs-col {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.summary-champ-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+}
+
+.summary-champ-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.summary-champ-left img {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+}
+
+.summary-roles-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+}
+
+.role-bars-container {
+    display: flex;
+    align-items: flex-end;
+    gap: 6px;
+    height: 44px;
+}
+
+.role-bar-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+}
+
+.role-bar-track {
+    width: 14px;
+    height: 34px;
+    background: #0f172a;
+    border-radius: 2px;
+    display: flex;
+    align-items: flex-end;
+    overflow: hidden;
+}
+
+.role-bar-fill {
+    width: 100%;
+    background: #2563eb;
+    border-radius: 2px;
+}
+
+.role-bar-label {
+    font-size: 9px;
+    color: #64748b;
+    font-weight: 700;
+}
+
+/* Match Cards List (OP.GG Style) */
+.matches-list-container {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.match-card {
+    display: grid;
+    grid-template-columns: 85px 125px 115px 95px minmax(130px, 1fr);
+    gap: 10px;
+    align-items: center;
+    border-radius: 8px;
+    padding: 10px 12px;
+    transition: transform 0.15s, border-color 0.15s;
+    min-width: 0;
+}
+
+.match-card:hover {
+    transform: translateX(2px);
+}
+
+.match-card.win {
+    background: rgba(37, 99, 235, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-left: 5px solid #38bdf8;
+}
+
+.match-card.defeat {
+    background: rgba(225, 29, 72, 0.08);
+    border: 1px solid rgba(244, 63, 94, 0.25);
+    border-left: 5px solid #f43f5e;
+}
+
+.match-info-col {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11px;
+}
+
+.match-queue-name {
+    font-weight: 700;
+    color: #f1f5f9;
+}
+
+.match-time-ago {
+    color: #94a3b8;
+}
+
+.match-result-text {
+    font-size: 13px;
+    font-weight: 800;
+    margin-top: 2px;
+}
+
+.match-card.win .match-result-text { color: #38bdf8; }
+.match-card.defeat .match-result-text { color: #f43f5e; }
+
+.match-duration {
+    color: #94a3b8;
+}
+
+/* Champion, Spells & Runes */
+.match-champ-col {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.match-avatar-wrapper {
+    position: relative;
+    width: 44px;
+    height: 44px;
+}
+
+.match-avatar-img {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    border: 1px solid #334155;
+}
+
+.match-level-badge {
+    position: absolute;
+    bottom: -2px;
+    right: -2px;
+    background: #0f172a;
+    border: 1px solid #334155;
+    font-size: 10px;
+    font-weight: 800;
+    color: #fff;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.match-spells-col {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.match-spell-icon {
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    border: 1px solid #334155;
+}
+
+/* KDA Col */
+.match-kda-col {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.match-kda-text {
+    font-size: 14px;
+    font-weight: 800;
+    color: #f8fafc;
+}
+
+.match-kda-ratio {
+    font-size: 11px;
+    font-weight: 700;
+    color: #94a3b8;
+}
+
+.match-cs-text {
+    font-size: 11px;
+    color: #94a3b8;
+}
+
+.match-pkill-text {
+    font-size: 11px;
+    font-weight: 700;
+    color: #f43f5e;
+}
+
+/* Items Grid (7 slots: 6 items + ward) */
+.match-items-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 22px);
+    gap: 3px;
+}
+
+.match-item-slot {
+    width: 22px;
+    height: 22px;
+    background: #0b0f19;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 4px;
+    overflow: hidden;
+}
+
+.match-item-slot img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+
+/* 10 Players Mini-Grid */
+.match-players-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px 8px;
+    font-size: 11px;
+    min-width: 0;
+}
+
+.match-mini-player {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: #94a3b8;
+    min-width: 0;
+}
+
+.match-mini-player span {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    min-width: 0;
+}
+
+.match-mini-player.is-me {
+    color: #fff;
+    font-weight: 700;
+}
+
+.match-mini-player img {
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    flex-shrink: 0;
+}

@@ -1,0 +1,47 @@
+import os
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import ddragon  # noqa: E402
+
+FAKE_DDRAGON = {
+    "version": "99.1.1",
+    "champions": {
+        "99": {"id": "Lux", "name": "Lux", "tags": ["Mage", "Support"], "info": {"attack": 2, "magic": 9}},
+        "238": {"id": "Zed", "name": "Zed", "tags": ["Assassin"], "info": {"attack": 9, "magic": 1}},
+        "54": {"id": "Malphite", "name": "Malphite", "tags": ["Tank", "Fighter"], "info": {"attack": 5, "magic": 7}},
+        "62": {"id": "MonkeyKing", "name": "Wukong", "tags": ["Fighter", "Tank"], "info": {"attack": 8, "magic": 2}},
+        "222": {"id": "Jinx", "name": "Jinx", "tags": ["Marksman"], "info": {"attack": 9, "magic": 4}},
+    },
+    "styles": {"8200": {"name": "Sorcery", "icon": "x.png"}},
+    "runes": {"8229": {"style": 8200, "name": "Arcane Comet", "icon": "c.png"}},
+    "spells": {"4": {"id": "SummonerFlash", "name": "Flash"}},
+    "shards": {},
+    "items": {
+        "1055": {"name": "Doran's Blade", "purchasable": True, "sr": True},
+        "2003": {"name": "Health Potion", "purchasable": True, "sr": True},
+        "3340": {"name": "Stealth Ward", "purchasable": True, "sr": True},
+        "3047": {"name": "Plated Steelcaps", "purchasable": True, "sr": True},
+        "3111": {"name": "Mercury's Treads", "purchasable": True, "sr": True},
+        "3157": {"name": "Zhonya's Hourglass", "purchasable": True, "sr": True},
+        "6653": {"name": "Liandry's Torment", "purchasable": True, "sr": True},
+        "2055": {"name": "Control Ward", "purchasable": True, "sr": True},
+        "9999": {"name": "Removed Item", "purchasable": False, "sr": True},
+        "8888": {"name": "ARAM only", "purchasable": True, "sr": False},
+    },
+}
+
+
+@pytest.fixture(autouse=True)
+def fake_ddragon(tmp_path, monkeypatch):
+    """Data Dragon con datos fijos y sin red (get_ddragon no lanza la descarga en segundo plano)."""
+    dd = ddragon.DataDragon(cache_dir=str(tmp_path / "ddragon"))
+    dd._set_data(FAKE_DDRAGON)
+    monkeypatch.setattr(ddragon, "_instance", dd)
+    # Las cachés en disco de la app van a una carpeta temporal
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    return dd

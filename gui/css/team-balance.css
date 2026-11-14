@@ -1,0 +1,272 @@
+/* ========================================================
+   ESTILOS PREMIUM PARA EL BALANCE Y PREDICCIÓN DE EQUIPOS
+   ======================================================== */
+.team-balance-card {
+    background: linear-gradient(145deg, #111827, #0b0f19);
+    border: 1px solid #1f293d;
+    border-radius: 12px;
+    padding: 20px;
+    box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5), 0 0 15px rgba(56, 189, 248, 0.05);
+    margin-bottom: 22px;
+    position: relative;
+    overflow: hidden;
+}
+
+.team-balance-card::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, #38bdf8 0%, #818cf8 50%, #f43f5e 100%);
+}
+
+.tb-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 16px;
+}
+
+.tb-team-badge {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.tb-team-name {
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+}
+
+.tb-team-name.blue {
+    color: #38bdf8;
+}
+
+.tb-team-name.red {
+    color: #f43f5e;
+}
+
+.tb-win-prob {
+    font-size: 26px;
+    font-weight: 900;
+    letter-spacing: -0.5px;
+}
+
+.tb-win-prob.blue {
+    color: #38bdf8;
+    text-shadow: 0 0 14px rgba(56, 189, 248, 0.4);
+}
+
+.tb-win-prob.red {
+    color: #f43f5e;
+    text-shadow: 0 0 14px rgba(244, 63, 94, 0.4);
+}
+
+.tb-vs-badge {
+    background: #1e293b;
+    border: 1px solid #334155;
+    padding: 6px 14px;
+    border-radius: 20px;
+    font-size: 11px;
+    font-weight: 800;
+    color: #94a3b8;
+    letter-spacing: 1px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+/* Barra dual de probabilidad */
+.tb-bar-container {
+    height: 14px;
+    background: #0f172a;
+    border-radius: 7px;
+    overflow: hidden;
+    display: flex;
+    position: relative;
+    margin-bottom: 16px;
+    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.6);
+}
+
+.tb-bar-blue {
+    height: 100%;
+    background: linear-gradient(90deg, #1d4ed8, #38bdf8);
+    transition: width 0.6s cubic-bezier(0.4, 0, 0.2, 1);
+    box-shadow: 0 0 10px rgba(56, 189, 248, 0.5);
+}
+
+.tb-bar-red {
+    height: 100%;
+    background: linear-gradient(90deg, #f43f5e, #be123c);
+    transition: width 0.6s cubic-bezier(0.4, 0, 0.2, 1);
+    box-shadow: 0 0 10px rgba(244, 63, 94, 0.5);
+}
+
+.tb-bar-indicator {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 3px;
+    background: #ffffff;
+    box-shadow: 0 0 6px #fff;
+    transform: translateX(-50%);
+    z-index: 2;
+}
+
+/* Veredicto de Partida */
+.tb-verdict-box {
+    padding: 12px 16px;
+    border-radius: 8px;
+    margin-bottom: 18px;
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.tb-verdict-box.ally_dominant, .tb-verdict-box.ally_favored {
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-left: 4px solid #38bdf8;
+}
+
+.tb-verdict-box.balanced {
+    background: rgba(168, 85, 247, 0.08);
+    border: 1px solid rgba(168, 85, 247, 0.25);
+    border-left: 4px solid #a855f7;
+}
+
+.tb-verdict-box.enemy_favored, .tb-verdict-box.enemy_dominant {
+    background: rgba(244, 63, 94, 0.08);
+    border: 1px solid rgba(244, 63, 94, 0.25);
+    border-left: 4px solid #f43f5e;
+}
+
+.tb-verdict-title {
+    font-weight: 800;
+    font-size: 14px;
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.tb-verdict-desc {
+    color: #cbd5e1;
+    font-size: 12px;
+}
+
+/* Grid de Métricas Comparativas */
+.tb-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 14px;
+}
+
+.tb-card {
+    background: #151d2c;
+    border: 1px solid #233045;
+    border-radius: 8px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+}
+
+.tb-card-title {
+    font-size: 11px;
+    font-weight: 800;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-bottom: 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.tb-stat-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 12px;
+    padding: 4px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.tb-stat-row:last-child {
+    border-bottom: none;
+}
+
+.tb-stat-label {
+    color: #94a3b8;
+}
+
+.tb-stat-val-group {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    font-weight: 700;
+}
+
+/* Daño bar mini */
+.tb-dmg-bar {
+    height: 6px;
+    background: #0f172a;
+    border-radius: 3px;
+    display: flex;
+    overflow: hidden;
+    margin: 6px 0;
+}
+
+.tb-dmg-ad { background: #f97316; height: 100%; }
+.tb-dmg-ap { background: #38bdf8; height: 100%; }
+.tb-dmg-tank { background: #22c55e; height: 100%; }
+
+.tb-alert-badge {
+    background: rgba(244, 63, 94, 0.15);
+    border: 1px solid #f43f5e;
+    color: #fca5a5;
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    margin-top: 8px;
+    line-height: 1.4;
+}
+
+/* Key player mini cards */
+.tb-key-item {
+    background: #0f172a;
+    border: 1px solid #233045;
+    padding: 8px 10px;
+    border-radius: 6px;
+    margin-bottom: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.tb-key-item:last-child {
+    margin-bottom: 0;
+}
+
+.tb-key-role {
+    font-size: 10px;
+    font-weight: 800;
+    text-transform: uppercase;
+}
+
+.tb-key-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #f8fafc;
+    display: flex;
+    justify-content: space-between;
+}
+
+.tb-key-sub {
+    font-size: 11px;
+    color: #94a3b8;
+}

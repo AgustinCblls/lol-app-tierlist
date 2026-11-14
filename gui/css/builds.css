@@ -1,0 +1,183 @@
+/* Vista 2: Build & Runas */
+.search-bar-container {
+    margin-bottom: 24px;
+    display: flex;
+    gap: 12px;
+}
+
+.build-role-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 20px;
+    background: #0d131f;
+    padding: 8px 16px;
+    border-radius: 8px;
+    border: 1px solid #1f293d;
+}
+
+.build-role-label {
+    font-size: 11px;
+    font-weight: 800;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+.build-role-btn {
+    background: #151d2c;
+    border: 1px solid #233045;
+    color: #94a3b8;
+    padding: 5px 12px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.2s;
+}
+
+.build-role-btn:hover {
+    background: #1e293b;
+    color: #fff;
+    border-color: #38bdf8;
+}
+
+.build-role-btn.active {
+    background: #2563eb;
+    color: #fff;
+    border-color: #38bdf8;
+    box-shadow: 0 0 10px rgba(37, 99, 235, 0.4);
+}
+
+.search-input {
+    flex: 1;
+    background: #111827;
+    border: 1px solid #1f2937;
+    border-radius: 8px;
+    padding: 12px 18px;
+    color: #fff;
+    font-size: 14px;
+    outline: none;
+    transition: border 0.2s;
+}
+
+.search-input:focus {
+    border-color: #2563eb;
+}
+
+.build-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 24px;
+}
+
+.build-card {
+    background: #111827;
+    border-radius: 12px;
+    border: 1px solid #1f2937;
+    padding: 20px;
+}
+
+.card-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: #e2e8f0;
+    margin-bottom: 16px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.runes-tree {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-bottom: 18px;
+}
+
+.rune-group {
+    background: #182234;
+    padding: 12px;
+    border-radius: 8px;
+}
+
+.rune-group-title {
+    font-size: 12px;
+    color: #94a3b8;
+    margin-bottom: 8px;
+    font-weight: 600;
+}
+
+.rune-item-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.rune-pill {
+    background: #0f172a;
+    border: 1px solid #334155;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    color: #e2e8f0;
+}
+
+/* Runas, hechizos y objetos con icono (Data Dragon) */
+.icon-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 10px 3px 3px;
+}
+
+.icon-pill-img {
+    width: 28px;
+    height: 28px;
+    border-radius: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    object-fit: cover;
+}
+
+.style-title-icon {
+    width: 18px;
+    height: 18px;
+    margin-right: 6px;
+    vertical-align: middle;
+}
+
+.btn-primary {
+    background: #2563eb;
+    color: #fff;
+    border: none;
+    border-radius: 8px;
+    padding: 10px 18px;
+    font-weight: 600;
+    font-size: 13px;
+    cursor: pointer;
+    transition: background 0.2s;
+    width: 100%;
+    margin-top: 12px;
+}
+
+.btn-primary:hover {
+    background: #1d4ed8;
+}
+
+.btn-secondary {
+    background: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 10px 18px;
+    font-weight: 600;
+    font-size: 13px;
+    cursor: pointer;
+    transition: background 0.2s, border-color 0.2s;
+}
+
+.btn-secondary:hover {
+    background: #273449;
+    border-color: #475569;
+}

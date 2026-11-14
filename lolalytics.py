@@ -1,9 +1,26 @@
+import os
 import re
 import json
+import logging
 import requests
 from bs4 import BeautifulSoup
 from typing import Dict, List, Any, Optional
+from cache import TTLCache
+from config import user_data_dir
 from ddragon import get_ddragon
+from roles import LANES, normalize_lane
+
+log = logging.getLogger(__name__)
+
+# Las estadísticas de Lolalytics cambian como mucho unas pocas veces al día
+CACHE_TTL_SECONDS = 6 * 3600
+# Un rol es viable para un campeón si al menos este % de los jugadores de esa línea lo eligen
+VIABLE_ROLE_MIN_PICKRATE = 1.0
+MAX_VIABLE_ROLES = 3
+
+
+class LolalyticsUnavailable(RuntimeError):
+    """Lolalytics no respondió o cambió el formato de su página y no se pudieron leer datos."""
 
 # Mapeo de estilos principales de runas en League of Legends
 STYLE_NAMES = {
@@ -66,8 +83,8 @@ CHAMPION_SLUG_OVERRIDES = {
     "renata glasc": "renata",
 }
 
-# Diccionario de campeones multi-rol más jugados y sus líneas viables
-CHAMPION_COMMON_ROLES = {
+# Respaldo sin conexión: los roles viables se calculan con las tier lists por línea (get_champion_viable_roles)
+FALLBACK_CHAMPION_ROLES = {
     "lux": ["middle", "support"],
     "karma": ["support", "middle", "top"],
     "swain": ["middle", "support", "bottom"],
@@ -134,9 +151,16 @@ class LolalyticsClient:
             "Accept-Language": "en-US,en;q=0.9",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
         })
-        self._counters_cache: Dict[str, Any] = {}
-        self._matchups_cache: Dict[str, Any] = {}
-        self._build_cache: Dict[str, Any] = {}
+        self._cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS, max_entries=400,
+                               path=os.path.join(user_data_dir("cache"), "lolalytics.json"))
+
+    def _cached(self, key: str, loader):
+        """Devuelve el valor cacheado o lo calcula con loader() y lo guarda (solo si no falla)."""
+        value = self._cache.get(key)
+        if value is None:
+            value = loader()
+            self._cache.set(key, value)
+        return value
 
     def _slugify_champion(self, name: str) -> str:
         clean = name.strip().lower()
@@ -148,6 +172,10 @@ class LolalyticsClient:
         return get_ddragon().champion_name(champion_id) or f"Champ {champion_id}"
 
     def get_tierlist(self, lane: str = "all", tier: str = "emerald_plus") -> Dict[str, Any]:
+        lane = normalize_lane(lane) or "all"
+        return self._cached(f"tierlist:{lane}:{tier}", lambda: self._fetch_tierlist(lane, tier))
+
+    def _fetch_tierlist(self, lane: str, tier: str) -> Dict[str, Any]:
         """
         Obtiene la Tier List de Lolalytics para una linea y tier especificos.
         lane: 'all', 'top', 'jungle', 'middle', 'bottom', 'support'
@@ -160,7 +188,7 @@ class LolalyticsClient:
             params["tier"] = tier
 
         url = f"{self.BASE_URL}/tierlist/"
-        print(f"[*] Consultando Lolalytics (lane={lane}, tier={tier})...")
+        log.info(f"Consultando Lolalytics (lane={lane}, tier={tier})...")
         response = self.session.get(url, params=params, timeout=15)
         response.raise_for_status()
 
@@ -179,7 +207,7 @@ class LolalyticsClient:
         if patch_match:
             patch = patch_match.group(1)
 
-        print(f"[+] Parche detectado: {patch} | Average Tier Winrate: {avg_winrate}%")
+        log.info(f"Parche detectado: {patch} | Average Tier Winrate: {avg_winrate}%")
 
         # 3. Extraer el catálogo completo de campeones desde el estado JSON de Qwik
         TIER_MAP = {
@@ -247,9 +275,9 @@ class LolalyticsClient:
                         })
 
                     champions.sort(key=lambda x: (x["rank"] is None, x["rank"] if x["rank"] is not None else 999))
-                    print(f"[+] Total de campeones cargados para '{lane}': {len(champions)}")
+                    log.info(f"Total de campeones cargados para '{lane}': {len(champions)}")
             except Exception as e:
-                print(f"[!] Error procesando Qwik tierlist: {e}")
+                log.warning(f"Error procesando Qwik tierlist: {e}")
 
         # 4. Fallback a filas HTML tradicionales si Qwik no arrojó resultados
         if not champions:
@@ -302,6 +330,10 @@ class LolalyticsClient:
                 except Exception:
                     continue
 
+        if not champions:
+            raise LolalyticsUnavailable(
+                "Lolalytics no devolvió campeones: puede que la web haya cambiado su formato o no esté disponible.")
+
         return {
             "patch": patch,
             "lane": lane,
@@ -315,8 +347,28 @@ class LolalyticsClient:
         """
         Devuelve la lista de roles viables/populares para un campeón (ej: Lux -> ['middle', 'support']).
         """
-        slug = self._slugify_champion(champion_name)
-        return CHAMPION_COMMON_ROLES.get(slug, ["default"])
+        champ_id = get_ddragon().champion_id(champion_name)
+        name = get_ddragon().champion_name(champ_id) or champion_name
+        candidates = []
+        try:
+            for lane in LANES:
+                for c in self.get_tierlist(lane)["champions"]:
+                    if c["name"] == name and c.get("rank") and c["pickrate"] >= VIABLE_ROLE_MIN_PICKRATE:
+                        candidates.append((c["pickrate"], lane))
+        except Exception as e:
+            log.warning("No se pudieron calcular los roles viables de %s: %s", champion_name, e)
+            return FALLBACK_CHAMPION_ROLES.get(self._slugify_champion(champion_name), ["default"])
+
+        roles = [lane for _, lane in sorted(candidates, reverse=True)[:MAX_VIABLE_ROLES]]
+        return roles or ["default"]
+
+    def prefetch_lane_tierlists(self):
+        """Descarga en segundo plano las tier lists por línea (las usa get_champion_viable_roles)."""
+        for lane in LANES:
+            try:
+                self.get_tierlist(lane)
+            except Exception as e:
+                log.warning("No se pudo precargar la tier list de %s: %s", lane, e)
 
     def get_champion_build(self, champion_name: str, lane: Optional[str] = None, tier: str = "emerald_plus") -> Dict[str, Any]:
         """
@@ -324,15 +376,11 @@ class LolalyticsClient:
         para un campeon especifico desde Lolalytics.
         """
         slug = self._slugify_champion(champion_name)
-        norm_lane = lane.lower() if lane and lane.lower() != "all" else None
-        if norm_lane == "mid":
-            norm_lane = "middle"
-        elif norm_lane == "adc":
-            norm_lane = "bottom"
+        norm_lane = normalize_lane(lane)
+        return self._cached(f"build:{slug}:{norm_lane or 'default'}:{tier}",
+                            lambda: self._fetch_champion_build(champion_name, slug, norm_lane, tier))
 
-        cache_key = f"{slug}_{norm_lane or 'default'}_{tier}"
-        if cache_key in self._build_cache:
-            return self._build_cache[cache_key]
+    def _fetch_champion_build(self, champion_name: str, slug: str, norm_lane: Optional[str], tier: str) -> Dict[str, Any]:
 
         url = f"{self.BASE_URL}/{slug}/build/"
         params = {}
@@ -341,14 +389,15 @@ class LolalyticsClient:
         if tier != "emerald_plus":
             params["tier"] = tier
 
-        print(f"[*] Obteniendo build de {champion_name} ({slug}) [Rol: {norm_lane or 'Default'}] en Lolalytics...")
+        log.info(f"Obteniendo build de {champion_name} ({slug}) [Rol: {norm_lane or 'Default'}] en Lolalytics...")
         response = self.session.get(url, params=params, timeout=15)
         response.raise_for_status()
 
         soup = BeautifulSoup(response.text, "lxml")
         qwik_tag = soup.find("script", type="qwik/json")
         if not qwik_tag or not qwik_tag.string:
-            raise ValueError(f"No se pudo encontrar el estado de datos en la pagina de {champion_name}.")
+            raise LolalyticsUnavailable(f"No se pudo leer la página de build de {champion_name} en Lolalytics "
+                                        "(¿cambió el formato de la web?).")
 
         qwik_data = json.loads(qwik_tag.string)
         objs = qwik_data.get("objs", [])
@@ -484,7 +533,6 @@ class LolalyticsClient:
             "most_popular": popular,
             "highest_winrate": highest_wr
         }
-        self._build_cache[cache_key] = result
         return result
 
     def get_champion_multi_builds(self, champion_name: str, requested_lane: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
@@ -504,7 +552,7 @@ class LolalyticsClient:
                 role_key = r if r != "default" else "primary"
                 builds[role_key] = b
             except Exception as e:
-                print(f"[!] No se pudo obtener build de {champion_name} para {r}: {e}")
+                log.warning(f"No se pudo obtener build de {champion_name} para {r}: {e}")
 
         if not builds:
             builds["primary"] = self.get_champion_build(champion_name)
@@ -516,10 +564,11 @@ class LolalyticsClient:
         Analiza el enfrentamiento directo entre dos campeones (Matchup / Counters)
         obteniendo el winrate relativo, la dificultad, objetos recomendados de counter y consejos de línea.
         """
-        cache_key = f"{my_champion.lower()}_vs_{enemy_champion.lower()}_{lane or 'all'}"
-        if cache_key in self._matchups_cache:
-            return self._matchups_cache[cache_key]
+        lane = normalize_lane(lane)
+        return self._cached(f"matchup:{my_champion.lower()}:{enemy_champion.lower()}:{lane or 'all'}",
+                            lambda: self._fetch_matchup_analysis(my_champion, enemy_champion, lane))
 
+    def _fetch_matchup_analysis(self, my_champion: str, enemy_champion: str, lane: Optional[str]) -> Dict[str, Any]:
         my_slug = self._slugify_champion(my_champion)
         enemy_slug = self._slugify_champion(enemy_champion)
 
@@ -529,7 +578,7 @@ class LolalyticsClient:
             params["lane"] = lane
             params["vslane"] = lane
 
-        print(f"[*] Consultando enfrentamiento {my_champion} vs {enemy_champion} en Lolalytics...")
+        log.info(f"Consultando enfrentamiento {my_champion} vs {enemy_champion} en Lolalytics...")
         res = self.session.get(url, params=params, timeout=12)
         if res.status_code != 200:
             raise ValueError(f"No se pudo cargar el matchup de {my_champion} vs {enemy_champion}")
@@ -611,7 +660,6 @@ class LolalyticsClient:
             "counter_items": counter_items,
             "counter_notes": counter_notes
         }
-        self._matchups_cache[cache_key] = result
         return result
 
     def get_champion_counters(self, champion_name: str, lane: Optional[str] = None) -> Dict[str, Any]:
@@ -620,23 +668,27 @@ class LolalyticsClient:
         - worst: Los 5 campeones que más le ganan (Peores Matchups / Counters rivales)
         - best: Los 5 campeones a los que más destroza (Mejores Matchups / Presas Fáciles)
         """
-        cache_key = f"{champion_name.lower()}_{lane or 'all'}"
-        if cache_key in self._counters_cache:
-            return self._counters_cache[cache_key]
+        lane = normalize_lane(lane)
+        return self._cached(f"counters:{champion_name.lower()}:{lane or 'all'}",
+                            lambda: self._fetch_champion_counters(champion_name, lane))
 
+    def _fetch_champion_counters(self, champion_name: str, lane: Optional[str]) -> Dict[str, Any]:
         slug = self._slugify_champion(champion_name)
         url = f"{self.BASE_URL}/{slug}/counters/"
         params = {}
         if lane and lane in ["top", "jungle", "middle", "bottom", "support"]:
             params["lane"] = lane
 
-        print(f"[*] Obteniendo lista de counters de {champion_name} ({lane or 'general'}) en Lolalytics...")
+        log.info(f"Obteniendo lista de counters de {champion_name} ({lane or 'general'}) en Lolalytics...")
         res = self.session.get(url, params=params, timeout=12)
         if res.status_code != 200:
             raise ValueError(f"No se pudieron cargar los counters de {champion_name}")
 
         soup = BeautifulSoup(res.text, "lxml")
         cards = soup.find_all("div", class_=re.compile(r"h-\[254px\]"))
+        if not cards:
+            raise LolalyticsUnavailable(f"No se encontraron counters de {champion_name} en Lolalytics "
+                                        "(¿cambió el formato de la web?).")
 
         parsed = []
         for c in cards:
@@ -674,7 +726,6 @@ class LolalyticsClient:
             "worst": worst,
             "best": best
         }
-        self._counters_cache[cache_key] = result
         return result
 
 if __name__ == "__main__":

@@ -1,20 +1,76 @@
 import os
-import re
 import json
 import base64
 import ssl
 import time
+import logging
 import threading
 import requests
 import urllib3
-from typing import Optional, Dict, Any, List, Callable, Tuple
+from typing import Optional, Dict, Any, List, Callable, Tuple, Iterable
 from ddragon import get_ddragon
+from roles import normalize_lane
+
+log = logging.getLogger(__name__)
 
 try:
     import websocket
 except ImportError:
     websocket = None
-    print("[!] Módulo 'websocket-client' no disponible; se mantendrá polling HTTP.")
+    log.warning("Módulo 'websocket-client' no disponible; se mantendrá polling HTTP.")
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+# Eventos del LCU que escucha la app (solo estos: suscribirse a todo el bus genera cientos de mensajes por minuto)
+EVENT_CHAMP_SELECT = "OnJsonApiEvent_lol-champ-select_v1_session"
+EVENT_GAMEFLOW_PHASE = "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase"
+DEFAULT_EVENTS = (EVENT_CHAMP_SELECT, EVENT_GAMEFLOW_PHASE)
+
+# Región del cliente (/riotclient/region-locale) -> plataforma de la Riot API
+REGION_TO_PLATFORM = {
+    "NA": "na1", "NA1": "na1", "EUW": "euw1", "EUW1": "euw1", "EUNE": "eun1", "EUN1": "eun1",
+    "LA1": "la1", "LAN": "la1", "LA2": "la2", "LAS": "la2", "BR": "br1", "BR1": "br1",
+    "KR": "kr", "JP": "jp1", "JP1": "jp1", "OC1": "oc1", "OCE": "oc1", "TR": "tr1", "TR1": "tr1",
+    "RU": "ru", "ME1": "me1", "PH2": "ph2", "SG2": "sg2", "TH2": "th2", "TW2": "tw2", "VN2": "vn2",
+}
+
+
+def parse_champ_select_status(session: Dict[str, Any], champion_name: Callable[[int], Optional[str]]) -> Optional[Dict[str, Any]]:
+    """
+    Estado del jugador local a partir de una sesión de /lol-champ-select/v1/session.
+    Retorna None si el jugador local no aparece en la sesión.
+    """
+    local_cell_id = session.get("localPlayerCellId")
+    me = next((p for p in session.get("myTeam", []) if p.get("cellId") == local_cell_id), None)
+    if not me:
+        return None
+
+    champ_id = me.get("championId", 0) or 0
+    pick_intent = me.get("championPickIntent", 0) or 0
+    role = (me.get("assignedPosition") or "").lower()
+    role = normalize_lane(role) or role or "all"
+
+    # Fijado (lock-in): en draft la acción propia de pick queda completed; en ARAM/Blind championId > 0 de inmediato
+    is_locked = champ_id > 0
+    for action_group in session.get("actions", []):
+        for action in action_group:
+            if action.get("actorCellId") == local_cell_id and action.get("type") == "pick" and action.get("completed"):
+                is_locked = True
+                champ_id = action.get("championId", champ_id)
+
+    target_id = champ_id if is_locked else pick_intent
+    return {
+        "in_champ_select": True,
+        "cell_id": local_cell_id,
+        "role": role,
+        "champion_id": champ_id,
+        "pick_intent_id": pick_intent,
+        "champion_name": champion_name(target_id) if target_id else None,
+        "is_locked_in": is_locked,
+    }
 
 # Desactivar advertencias de certificados autofirmados del cliente local de LoL
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -24,12 +80,17 @@ class LCUWebSocketClient:
     Cliente WebSocket nativo para el bus de eventos WAMP de League of Legends.
     Recibe notificaciones push en tiempo real (0 ms de retraso, 0% CPU en reposo).
     """
-    def __init__(self, credentials_provider: Callable[[], Optional[Tuple[int, str]]], on_event_callback: Callable[[str, Any, str], None]):
+    def __init__(self, credentials_provider: Callable[[], Optional[Tuple[int, str]]],
+                 on_event_callback: Callable[[str, Any, str], None],
+                 events: Iterable[str] = DEFAULT_EVENTS):
         self.credentials_provider = credentials_provider
         self.on_event_callback = on_event_callback
+        self.events = tuple(events)
         self.ws = None
         self.running = False
         self.thread = None
+        # True solo mientras el socket está abierto y suscrito: si se cae, la app vuelve al polling HTTP
+        self.connected = False
 
     def start(self):
         self.running = True
@@ -38,23 +99,32 @@ class LCUWebSocketClient:
 
     def _run(self):
         def on_open(ws):
-            # Suscribirse al bus general de eventos WAMP del LCU
             try:
-                ws.send(json.dumps([5, "OnJsonApiEvent"]))
-                print("[+] Conectado al bus de eventos WebSocket del cliente LoL (0ms Latencia)")
+                for event in self.events:
+                    ws.send(json.dumps([5, event]))
+                self.connected = True
+                log.info("Conectado al bus de eventos WebSocket del cliente LoL (%d eventos)", len(self.events))
             except Exception as e:
-                print(f"[!] Error suscribiendo a eventos WebSocket: {e}")
+                log.error("Error suscribiendo a eventos WebSocket: %s", e)
+
+        def on_close(ws, *_):
+            if self.connected:
+                log.info("WebSocket del cliente LoL desconectado; se usa polling HTTP hasta reconectar")
+            self.connected = False
 
         def on_message(ws, message):
             if not message:
                 return
             try:
                 payload = json.loads(message)
-                if isinstance(payload, list) and len(payload) >= 3 and payload[1] == "OnJsonApiEvent":
-                    ev = payload[2]
+            except ValueError:
+                return
+            if isinstance(payload, list) and len(payload) >= 3 and payload[1] in self.events:
+                ev = payload[2] or {}
+                try:
                     self.on_event_callback(ev.get("uri", ""), ev.get("data"), ev.get("eventType", ""))
-            except Exception:
-                pass
+                except Exception:
+                    log.exception("Error procesando evento %s", ev.get("uri"))
 
         while self.running:
             # Las credenciales se releen en cada intento: si el cliente de LoL se reinicia,
@@ -67,15 +137,19 @@ class LCUWebSocketClient:
                         f"wss://127.0.0.1:{port}/",
                         header=["Authorization: Basic " + auth_token],
                         on_open=on_open,
-                        on_message=on_message
+                        on_message=on_message,
+                        on_close=on_close,
+                        on_error=lambda ws, err: log.debug("Error de WebSocket: %s", err),
                     )
                     self.ws.run_forever(sslopt={"cert_reqs": ssl.CERT_NONE})
-                except Exception:
-                    pass
+                except Exception as e:
+                    log.debug("WebSocket terminó con error: %s", e)
+                self.connected = False
             time.sleep(3)
 
     def stop(self):
         self.running = False
+        self.connected = False
         if self.ws:
             try:
                 self.ws.close()
@@ -95,6 +169,7 @@ class LCUConnector:
 
     def __init__(self, custom_path: Optional[str] = None):
         self.client_path = custom_path
+        self._platform_id: Optional[str] = None
         self.port: Optional[int] = None
         self.password: Optional[str] = None
         self.protocol: str = "https"
@@ -114,14 +189,40 @@ class LCUConnector:
         """Obtiene el ID numerico de un campeon a partir de su nombre (ej. 'Wukong' -> 62)."""
         return self._ddragon.champion_id(champion_name)
 
+    @staticmethod
+    def find_install_dir_from_process() -> Optional[str]:
+        """
+        Carpeta de instalación del cliente leída de la línea de comandos de LeagueClientUx.exe
+        (--install-directory=...). Funciona aunque LoL esté instalado en una ruta no estándar.
+        """
+        if psutil is None:
+            return None
+        for proc in psutil.process_iter(["name", "cmdline"]):
+            try:
+                if (proc.info.get("name") or "").lower() != "leagueclientux.exe":
+                    continue
+                for arg in proc.info.get("cmdline") or []:
+                    if arg.startswith("--install-directory="):
+                        folder = arg.split("=", 1)[1].strip('"')
+                        if os.path.isdir(folder):
+                            return folder
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        return None
+
     def find_lockfile(self) -> Optional[str]:
-        """Busca el archivo lockfile en las rutas conocidas."""
-        paths_to_check = [self.client_path] if self.client_path else self.DEFAULT_PATHS
-        for folder in paths_to_check:
+        """Busca el lockfile: carpeta ya conocida, luego el proceso del cliente y por último rutas habituales."""
+        if self.client_path:
+            lock_path = os.path.join(self.client_path, "lockfile")
+            if os.path.isfile(lock_path):
+                return lock_path
+
+        for folder in [self.find_install_dir_from_process(), *self.DEFAULT_PATHS]:
             if not folder:
                 continue
             lock_path = os.path.join(folder, "lockfile")
             if os.path.isfile(lock_path):
+                self.client_path = folder  # recordar la carpeta para no volver a escanear procesos
                 return lock_path
         return None
 
@@ -204,61 +305,26 @@ class LCUConnector:
         """Obtiene los datos de la seleccion de campeon en curso."""
         return self.request("GET", "/lol-champ-select/v1/session")
 
-    def get_my_champ_select_status(self) -> Optional[Dict[str, Any]]:
+    def get_platform_id(self) -> Optional[str]:
+        """Plataforma de la Riot API ('la2', 'euw1'...) según la región del cliente conectado."""
+        if self._platform_id:
+            return self._platform_id
+        data = self.request("GET", "/riotclient/region-locale")
+        region = str((data or {}).get("region", "")).upper()
+        if region:
+            self._platform_id = REGION_TO_PLATFORM.get(region, region.lower())
+        return self._platform_id
+
+    def get_my_champ_select_status(self, session: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """
-        Analiza el estado del jugador local en la seleccion de campeones actual.
-        Retorna:
-          - in_champ_select: bool
-          - cell_id: int
-          - role: str (ej. 'top', 'jungle', 'middle', 'bottom', 'utility')
-          - champion_id: int (fijado/locked in)
-          - pick_intent_id: int (en hover, no fijado aun)
-          - champion_name: str
-          - is_locked_in: bool
+        Estado del jugador local en la selección de campeones (rol, campeón, si está fijado).
+        Si se pasa la sesión (por ejemplo, la que trae un evento del WebSocket) no se vuelve a pedir.
         """
-        session = self.get_champ_select_session()
+        if session is None:
+            session = self.get_champ_select_session()
         if not session:
             return None
-
-        local_cell_id = session.get("localPlayerCellId")
-        my_team = session.get("myTeam", [])
-        
-        me = next((p for p in my_team if p.get("cellId") == local_cell_id), None)
-        if not me:
-            return None
-
-        champ_id = me.get("championId", 0)
-        pick_intent = me.get("championPickIntent", 0)
-        role = me.get("assignedPosition", "all").lower()
-        if role == "utility":
-            role = "support"
-
-        # Comprobar si ya esta fijado (lock-in completado)
-        # 1. En draft normal/ranked: en 'actions' la accion propia de pick tiene completed == True
-        # 2. En ARAM o Blind: championId > 0 inmediatamente
-        is_locked = False
-        if champ_id > 0:
-            is_locked = True
-        
-        for action_group in session.get("actions", []):
-            for action in action_group:
-                if action.get("actorCellId") == local_cell_id and action.get("type") == "pick":
-                    if action.get("completed"):
-                        is_locked = True
-                        champ_id = action.get("championId", champ_id)
-
-        target_id = champ_id if is_locked else pick_intent
-        target_name = self.get_champion_name(target_id) if target_id else None
-
-        return {
-            "in_champ_select": True,
-            "cell_id": local_cell_id,
-            "role": role,
-            "champion_id": champ_id,
-            "pick_intent_id": pick_intent,
-            "champion_name": target_name,
-            "is_locked_in": is_locked
-        }
+        return parse_champ_select_status(session, self.get_champion_name)
 
     def apply_rune_page(self, page_name: str, primary_style_id: int, sub_style_id: int, selected_perk_ids: List[int]) -> bool:
         """
@@ -302,97 +368,45 @@ class LCUConnector:
 
         return False
 
+    # Bloques situacionales (IDs de Data Dragon). Los que ya no existan en el parche actual se descartan solos.
+    SITUATIONAL_BLOCKS = [
+        ("2. Opciones de Botas (Elige según el rival)", [3047, 3111, 3158, 3020, 3006, 3009]),
+        ("4. Situacional: Anti-Curación (Heridas Graves)", [3123, 3033, 3076, 3075, 3916, 3165]),
+        ("5. Situacional: Anti-Tanques & Penetración", [3036, 3135, 3137, 3153, 6694, 6653]),
+        ("6. Situacional: Supervivencia & Anti-Burst", [3157, 3026, 3140, 3139, 3156, 3102, 3053]),
+        ("7. Consumibles & Elixires de Late Game", [2055, 2031, 2138, 2139, 2140]),
+    ]
+    DEFAULT_START_ITEMS = [1055, 2003]
+    TRINKET_ID = 3340
+
+    def _item_entries(self, item_ids: Iterable[Any]) -> List[Dict[str, Any]]:
+        """Entradas de Item Set solo con objetos que existen y se compran en la Grieta en este parche."""
+        seen, entries = set(), []
+        for item_id in item_ids:
+            key = str(item_id)
+            if key in seen or not self._ddragon.item_available(item_id):
+                continue
+            seen.add(key)
+            entries.append({"id": key, "count": 1})
+        return entries
+
     def create_item_set_blocks(self, build_data: Dict[str, Any], role_name: str = "") -> List[Dict[str, Any]]:
-        """Crea los 7 bloques tácticos para una build específica."""
+        """Crea los bloques tácticos (inicio, botas, core, situacionales, consumibles) para una build."""
         pop = build_data.get("most_popular", {})
         items_data = pop.get("items", {})
         skill_prio = pop.get("skills", {}).get("priority", "Q>W>E")
-        
-        start_items = items_data.get("starting", [])
-        core_items = items_data.get("core", [])
-        
         role_tag = f" ({role_name})" if role_name else ""
-        
-        blocks = []
-        # 1. Inicio Recomendado
-        start_ids = [{"id": str(i["id"]), "count": 1} for i in start_items] if start_items else [{"id": "1055", "count": 1}, {"id": "2003", "count": 1}]
-        blocks.append({
-            "type": f"1. Inicio Recomendado{role_tag} & Visión",
-            "items": start_ids + [{"id": "3340", "count": 1}]
-        })
 
-        # 2. Opciones de Botas
-        blocks.append({
-            "type": "2. Opciones de Botas (Elige según el rival)",
-            "items": [
-                {"id": "3047", "count": 1}, # Punteras de Acero (Tabis - vs AD)
-                {"id": "3111", "count": 1}, # Botas de Mercurio (vs AP / CC)
-                {"id": "3158", "count": 1}, # Jonias (Vel. de Habilidad / CDR)
-                {"id": "3020", "count": 1}, # Hechicero (Penetración Mágica)
-                {"id": "3006", "count": 1}, # Berserker (Velocidad de Ataque)
-                {"id": "3009", "count": 1}  # Rapidez (vs Ralentizaciones)
-            ]
-        })
+        start_ids = [i["id"] for i in items_data.get("starting", [])] or self.DEFAULT_START_ITEMS
+        core_ids = [i["id"] for i in items_data.get("core", [])]
 
-        # 3. Core Build Principal
-        if core_items:
-            blocks.append({
-                "type": f"3. Core Build{role_tag} (Mayor WR • Max: {skill_prio})",
-                "items": [{"id": str(i["id"]), "count": 1} for i in core_items]
-            })
-
-        # 4. Situacional: Anti-Curación
-        blocks.append({
-            "type": "4. Situacional: Anti-Curación (Heridas Graves)",
-            "items": [
-                {"id": "3123", "count": 1}, # Llamado del Verdugo
-                {"id": "3033", "count": 1}, # Recordatorio Mortal
-                {"id": "3076", "count": 1}, # Chaleco de Zarzas
-                {"id": "3075", "count": 1}, # Malla de Espinas
-                {"id": "3916", "count": 1}, # Orbe del Olvido
-                {"id": "3165", "count": 1}  # Morellonomicon
-            ]
-        })
-
-        # 5. Situacional: Anti-Tanques & Penetración
-        blocks.append({
-            "type": "5. Situacional: Anti-Tanques & Penetración",
-            "items": [
-                {"id": "3036", "count": 1}, # Lord Dominik
-                {"id": "3135", "count": 1}, # Bastón del Vacío
-                {"id": "3137", "count": 1}, # Criptoflorecer
-                {"id": "3153", "count": 1}, # Rey Arruinado
-                {"id": "6694", "count": 1}, # Rencor de Serylda
-                {"id": "6653", "count": 1}  # Tormento de Liandry
-            ]
-        })
-
-        # 6. Situacional: Supervivencia & Anti-Burst
-        blocks.append({
-            "type": "6. Situacional: Supervivencia & Anti-Burst",
-            "items": [
-                {"id": "3157", "count": 1}, # Reloj de Arena de Zhonya
-                {"id": "3026", "count": 1}, # Ángel Guardián
-                {"id": "3140", "count": 1}, # Fajín de Mercurio (QSS)
-                {"id": "3139", "count": 1}, # Cimitarra Mercurial
-                {"id": "3156", "count": 1}, # Fauces de Malmortius
-                {"id": "3102", "count": 1}, # Velo de Banshee
-                {"id": "3053", "count": 1}  # Guantelete de Sterak
-            ]
-        })
-
-        # 7. Consumibles & Elixires
-        blocks.append({
-            "type": "7. Consumibles & Elixires de Late Game",
-            "items": [
-                {"id": "2055", "count": 1}, # Guardián de Control
-                {"id": "2031", "count": 1}, # Poción Reutilizable
-                {"id": "2138", "count": 1}, # Elixir de Hierro
-                {"id": "2139", "count": 1}, # Elixir de Brujería
-                {"id": "2140", "count": 1}  # Elixir de Cólera
-            ]
-        })
-        return blocks
+        blocks = [
+            {"type": f"1. Inicio Recomendado{role_tag} & Visión", "items": self._item_entries(start_ids + [self.TRINKET_ID])},
+            {"type": self.SITUATIONAL_BLOCKS[0][0], "items": self._item_entries(self.SITUATIONAL_BLOCKS[0][1])},
+            {"type": f"3. Core Build{role_tag} (Mayor WR • Max: {skill_prio})", "items": self._item_entries(core_ids)},
+        ]
+        blocks += [{"type": title, "items": self._item_entries(ids)} for title, ids in self.SITUATIONAL_BLOCKS[1:]]
+        return [b for b in blocks if b["items"]]
 
     def inject_multi_build_item_sets(self, champion_name: str, champion_id: int, multi_builds: Dict[str, Dict[str, Any]], active_role: str = "") -> bool:
         """
@@ -400,7 +414,6 @@ class LCUConnector:
         Permite al jugador tener todas las variantes en el menú desplegable de la tienda de LoL.
         """
         try:
-            folder_name = self.get_champion_folder_name(champion_id) or champion_name.replace(" ", "").replace("'", "")
             role_display_map = {
                 "middle": "Mid",
                 "mid": "Mid",
@@ -445,15 +458,16 @@ class LCUConnector:
                     start_items = items_data.get("starting", [])
                     core_items = items_data.get("core", [])
 
-                    start_ids = [{"id": str(i["id"]), "count": 1} for i in start_items] if start_items else [{"id": "1055", "count": 1}, {"id": "2003", "count": 1}]
+                    start_ids = [i["id"] for i in start_items] or self.DEFAULT_START_ITEMS
                     combined_blocks.append({
                         "type": f"1. Inicio Recomendado ({r_name})",
-                        "items": start_ids + [{"id": "3340", "count": 1}]
+                        "items": self._item_entries(start_ids + [self.TRINKET_ID])
                     })
-                    if core_items:
+                    core_entries = self._item_entries(i["id"] for i in core_items)
+                    if core_entries:
                         combined_blocks.append({
                             "type": f"3. Core Build ({r_name} • Max: {skill_prio})",
-                            "items": [{"id": str(i["id"]), "count": 1} for i in core_items]
+                            "items": core_entries
                         })
 
                 # Añadir los bloques situacionales universales
@@ -476,7 +490,8 @@ class LCUConnector:
                     "blocks": combined_blocks
                 })
 
-            # Sincronización 1: Vía API local del cliente LoL
+            # Sincronización vía API local del cliente (los archivos en Config/Champions ya no los lee el cliente)
+            ok = False
             try:
                 summoner = self.get_current_summoner()
                 if summoner and summoner.get("summonerId"):
@@ -488,26 +503,15 @@ class LCUConnector:
                                  if s.get("title", "") != own_title and not s.get("title", "").startswith(own_title + " (")]
                     sets_list.extend(created_sets)
                     existing["itemSets"] = sets_list
-                    self.request("PUT", f"/lol-item-sets/v1/item-sets/{sum_id}/sets", json=existing)
+                    ok = bool(self.request("PUT", f"/lol-item-sets/v1/item-sets/{sum_id}/sets", json=existing))
             except Exception as e:
-                print(f"[!] Error sincronizando Item Sets vía LCU API: {e}")
+                log.error("Error sincronizando Item Sets vía LCU API: %s", e)
 
-            # Sincronización 2: Vía archivos locales en Config/Champions/{folder}/Recommended/
-            lock_path = self.find_lockfile()
-            base_dir = os.path.dirname(lock_path) if lock_path else r"C:\Riot Games\League of Legends"
-            target_dir = os.path.join(base_dir, "Config", "Champions", folder_name, "Recommended")
-            os.makedirs(target_dir, exist_ok=True)
-
-            for s in created_sets:
-                clean_title = re.sub(r'[^a-zA-Z0-9_\-]', '_', s['title'])
-                target_file = os.path.join(target_dir, f"{clean_title}.json")
-                with open(target_file, "w", encoding="utf-8") as f:
-                    json.dump(s, f, indent=2)
-
-            print(f"[+] {len(created_sets)} Item Sets enriquecidos inyectados para {champion_name}")
-            return True
+            if ok:
+                log.info("%d Item Sets inyectados para %s", len(created_sets), champion_name)
+            return ok
         except Exception as e:
-            print(f"[!] Error al inyectar Item Sets: {e}")
+            log.warning(f"Error al inyectar Item Sets: {e}")
             return False
 
     def inject_item_set_for_champion(self, champion_name: str, champion_id: int, build_data: Dict[str, Any], role_name: str = "") -> bool:
@@ -525,7 +529,8 @@ class LCUConnector:
         auth_token = base64.b64encode(f"riot:{password}".encode("utf-8")).decode("utf-8")
         return port, auth_token
 
-    def start_websocket_listener(self, on_event_callback: Callable[[str, Any, str], None]) -> Optional[LCUWebSocketClient]:
+    def start_websocket_listener(self, on_event_callback: Callable[[str, Any, str], None],
+                                 events: Iterable[str] = DEFAULT_EVENTS) -> Optional[LCUWebSocketClient]:
         """
         Inicia el cliente WebSocket WAMP para recibir notificaciones push en tiempo real.
         Devuelve None si 'websocket-client' no está instalado, para que se use el polling HTTP.
@@ -533,7 +538,7 @@ class LCUConnector:
         if websocket is None or not self.connect():
             return None
 
-        ws_client = LCUWebSocketClient(self._websocket_credentials, on_event_callback)
+        ws_client = LCUWebSocketClient(self._websocket_credentials, on_event_callback, events)
         ws_client.start()
         return ws_client
 
