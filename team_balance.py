@@ -125,15 +125,25 @@ def calculate_team_balance(allies: List[Dict[str, Any]], enemies: List[Dict[str,
     evaluated_allies = [evaluate_player(p) for p in allies]
     evaluated_enemies = [evaluate_player(p) for p in enemies]
 
+    # Solo los jugadores con datos reales (rango o historial) cuentan para medias y jugadores clave.
+    # Bots y cuentas sin datos puntúan neutro (50) en la probabilidad.
+    def known(evaluated: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [ep for ep in evaluated if ep["player"].get("has_data", True)]
+
+    known_allies, known_enemies = known(evaluated_allies), known(evaluated_enemies)
+
+    def avg(evaluated: List[Dict[str, Any]], key: str, default: float) -> float:
+        return sum(ep[key] for ep in evaluated) / len(evaluated) if evaluated else default
+
     # Métricas Colectivas
-    avg_ally_wr = round(sum(ep["wr"] for ep in evaluated_allies) / len(evaluated_allies), 1)
-    avg_enemy_wr = round(sum(ep["wr"] for ep in evaluated_enemies) / len(evaluated_enemies), 1)
+    avg_ally_wr = round(avg(known_allies, "wr", 50.0), 1)
+    avg_enemy_wr = round(avg(known_enemies, "wr", 50.0), 1)
 
-    avg_ally_kda = round(sum(ep["kda"] for ep in evaluated_allies) / len(evaluated_allies), 1)
-    avg_enemy_kda = round(sum(ep["kda"] for ep in evaluated_enemies) / len(evaluated_enemies), 1)
+    avg_ally_kda = round(avg(known_allies, "kda", 2.0), 1)
+    avg_enemy_kda = round(avg(known_enemies, "kda", 2.0), 1)
 
-    avg_ally_tier_score = sum(ep["tier_base"] for ep in evaluated_allies) / len(evaluated_allies)
-    avg_enemy_tier_score = sum(ep["tier_base"] for ep in evaluated_enemies) / len(evaluated_enemies)
+    avg_ally_tier_score = avg(known_allies, "tier_base", 50.0)
+    avg_enemy_tier_score = avg(known_enemies, "tier_base", 50.0)
 
     ally_win_streaks = sum(1 for ep in evaluated_allies if ep["is_win_streak"])
     ally_loss_streaks = sum(1 for ep in evaluated_allies if ep["is_loss_streak"])
@@ -172,24 +182,25 @@ def calculate_team_balance(allies: List[Dict[str, Any]], enemies: List[Dict[str,
         verdict_desc = "El rival presenta un rendimiento ligeramente superior. Evita peleas innecesarias antes de alcanzar los picos de objetos."
         verdict_type = "enemy_favored"
 
-    # Identificar Jugadores Clave
-    # 1. MVP Aliado (Mayor puntaje aliado)
-    best_ally = max(evaluated_allies, key=lambda x: x["score"])
-    ally_mvp_data = {
-        "name": best_ally["player"].get("name", "Aliado"),
-        "champion": best_ally["player"].get("champion_name", "Campeón"),
-        "role": best_ally["player"].get("assigned_position", "").upper() or "LANE",
-        "reason": f"{best_ally['wr']}% WR | KDA {best_ally['kda']}:1 | {best_ally['player'].get('streak', 'Estable')}"
-    }
+    known_total = len(known_allies) + len(known_enemies)
+    if known_total < 4:
+        verdict_desc += (f" Ojo: solo hay datos de {known_total} de {len(allies) + len(enemies)} jugadores "
+                         "(bots o cuentas sin historial), así que la estimación es poco fiable.")
 
-    # 2. Mayor Amenaza Rival (Mayor puntaje rival)
-    best_enemy = max(evaluated_enemies, key=lambda x: x["score"])
-    enemy_threat_data = {
-        "name": best_enemy["player"].get("name", "Rival"),
-        "champion": best_enemy["player"].get("champion_name", "Campeón"),
-        "role": best_enemy["player"].get("assigned_position", "").upper() or "LANE",
-        "reason": f"{best_enemy['wr']}% WR | KDA {best_enemy['kda']}:1 | {best_enemy['player'].get('streak', 'Peligro')}"
-    }
+    # Identificar Jugadores Clave (solo entre jugadores con datos)
+    def key_player(evaluated: List[Dict[str, Any]], default_name: str, default_streak: str) -> Optional[Dict[str, Any]]:
+        if not evaluated:
+            return None
+        best = max(evaluated, key=lambda x: x["score"])
+        return {
+            "name": best["player"].get("name", default_name),
+            "champion": best["player"].get("champion_name", "Campeón"),
+            "role": best["player"].get("assigned_position", "").upper() or "LANE",
+            "reason": f"{best['wr']}% WR | KDA {best['kda']}:1 | {best['player'].get('streak', default_streak)}"
+        }
+
+    ally_mvp_data = key_player(known_allies, "Aliado", "Estable")
+    enemy_threat_data = key_player(known_enemies, "Rival", "Peligro")
 
     # Perfiles de Daño
     ally_damage = calc_damage_profile(allies)
@@ -217,6 +228,7 @@ def calculate_team_balance(allies: List[Dict[str, Any]], enemies: List[Dict[str,
             "streaks_loss": enemy_loss_streaks,
             "damage_profile": enemy_damage
         },
+        "known_players": {"allies": len(known_allies), "enemies": len(known_enemies)},
         "key_players": {
             "ally_mvp": ally_mvp_data,
             "enemy_threat": enemy_threat_data

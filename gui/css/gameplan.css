@@ -1,0 +1,225 @@
+/* Estrategia de partida generada por Claude */
+.gp-card {
+    background: linear-gradient(145deg, #1a1530, #0f172a);
+    border: 1px solid #4c3d8f;
+    border-radius: 12px;
+    padding: 16px 20px;
+    margin-bottom: 22px;
+}
+
+.gp-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 10px;
+}
+
+.gp-title {
+    font-size: 14px;
+    font-weight: 800;
+    color: #e2e8f0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.gp-meta {
+    font-size: 11px;
+    color: #a5b4fc;
+    font-weight: 600;
+}
+
+.gp-headline {
+    font-size: 13px;
+    color: #c7d2fe;
+    font-style: italic;
+    margin-bottom: 12px;
+}
+
+.gp-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.gp-item {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    background: rgba(15, 23, 42, 0.7);
+    border: 1px solid #2e3a55;
+    border-left: 3px solid #818cf8;
+    border-radius: 8px;
+    padding: 9px 12px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: #e2e8f0;
+}
+
+.gp-item-icon {
+    font-size: 15px;
+    line-height: 1.4;
+}
+
+.gp-item strong {
+    display: block;
+    color: #fff;
+    font-size: 11px;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+    margin-bottom: 2px;
+}
+
+.gp-item.kind-route,
+.gp-item.kind-lane { border-left-color: #38bdf8; }
+.gp-item.kind-rival { border-left-color: #f43f5e; }
+.gp-item.kind-win_condition { border-left-color: #facc15; }
+.gp-item.kind-teamfight { border-left-color: #22c55e; }
+.gp-item.kind-objectives { border-left-color: #a78bfa; }
+.gp-item.kind-alert { border-left-color: #f59e0b; }
+
+.gp-status {
+    font-size: 13px;
+    color: #94a3b8;
+}
+
+.gp-status.error { color: #f87171; }
+
+.gp-spinner {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    border: 2px solid #4c3d8f;
+    border-top-color: #a5b4fc;
+    border-radius: 50%;
+    animation: gp-spin 0.8s linear infinite;
+    vertical-align: -2px;
+    margin-right: 6px;
+}
+
+@keyframes gp-spin { to { transform: rotate(360deg); } }
+
+.gp-key-form {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.gp-key-form input {
+    flex: 1;
+    background: #0b0e14;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    color: #e2e8f0;
+    padding: 8px 10px;
+    font-size: 12px;
+}
+
+.gp-btn {
+    background: #4f46e5;
+    border: none;
+    border-radius: 6px;
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 6px 14px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.gp-btn:hover { background: #6366f1; }
+.gp-btn:disabled { opacity: 0.6; cursor: default; background: #4f46e5; }
+
+.gp-actions {
+    display: flex;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.gp-btn-ghost {
+    background: transparent;
+    border: 1px solid #4c3d8f;
+    color: #c7d2fe;
+}
+
+.gp-btn-ghost:hover { background: rgba(99, 102, 241, 0.15); }
+
+.gp-title { flex-wrap: wrap; }
+
+.gp-loading { margin-bottom: 10px; }
+
+/* Build recomendada por la IA */
+.gp-build {
+    margin-top: 12px;
+    background: rgba(15, 23, 42, 0.7);
+    border: 1px solid #2e3a55;
+    border-radius: 8px;
+    padding: 10px 12px;
+}
+
+.gp-build-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 13px;
+    font-weight: 800;
+    color: #e2e8f0;
+    margin-bottom: 8px;
+}
+
+.gp-build-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.4fr;
+    gap: 14px;
+}
+
+.gp-build-label {
+    font-size: 11px;
+    font-weight: 800;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin: 6px 0 6px;
+}
+
+.gp-core-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.gp-core-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 72px;
+    font-size: 10px;
+    color: #cbd5e1;
+    text-align: center;
+    gap: 3px;
+}
+
+.gp-item-img {
+    width: 34px;
+    height: 34px;
+    border-radius: 6px;
+    border: 1px solid #334155;
+    flex-shrink: 0;
+}
+
+.gp-build-row {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    font-size: 12px;
+    line-height: 1.45;
+    color: #cbd5e1;
+    margin-bottom: 8px;
+}
+
+.gp-build-row strong {
+    display: block;
+    color: #fff;
+    font-size: 12px;
+}

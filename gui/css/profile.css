@@ -538,3 +538,19 @@
     border-radius: 3px;
     flex-shrink: 0;
 }
+
+/* Aviso de perfil guardado / última actualización */
+.cache-note {
+    font-size: 11px;
+    color: #64748b;
+    margin-top: 4px;
+}
+
+.cache-note.offline {
+    color: #fbbf24;
+    background: rgba(251, 191, 36, 0.08);
+    border: 1px solid rgba(251, 191, 36, 0.3);
+    border-radius: 6px;
+    padding: 4px 8px;
+    display: inline-block;
+}

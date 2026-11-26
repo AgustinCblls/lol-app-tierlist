@@ -81,3 +81,22 @@ def test_riot_regional_routing(platform, region):
     client = RiotAPIClient(api_key="x")
     client.set_platform(platform)
     assert client.region == region
+
+
+def test_config_lives_in_appdata_and_migrates_legacy(tmp_path, monkeypatch):
+    import json
+    import config
+    old_exe = tmp_path / "exe_config.json"
+    old_src = tmp_path / "src_config.json"
+    old_exe.write_text(json.dumps({"hotkey": "f9", "gemini_api_key": "g-key", "riot_api_key": "RGAPI-1"}))
+    old_src.write_text(json.dumps({"hotkey": "ctrl+shift+x", "riot_api_key": ""}))
+    # Orden: junto al .exe primero (más específica)
+    monkeypatch.setattr(config, "legacy_config_paths", lambda: [str(old_exe), str(old_src)])
+    cfg = config.load_config()
+    assert cfg == {"hotkey": "f9", "gemini_api_key": "g-key", "riot_api_key": "RGAPI-1"}
+    assert config.config_path().startswith(str(tmp_path / "appdata"))
+    # Lo guardado persiste aunque desaparezcan los archivos antiguos (p. ej. al recompilar)
+    config.set_setting("riot_api_key", "RGAPI-2")
+    old_exe.unlink()
+    assert config.get_setting("riot_api_key") == "RGAPI-2"
+    assert config.get_setting("gemini_api_key") == "g-key"

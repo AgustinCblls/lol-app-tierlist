@@ -38,3 +38,22 @@ def test_damage_profile_uses_ddragon_classes():
 
 def test_empty_teams():
     assert calculate_team_balance([], [player("e")]) is None
+
+
+def test_players_without_data_do_not_skew_balance():
+    allies = [player(f"a{i}") for i in range(5)]
+    # Un rival real y cuatro bots/cuentas sin datos
+    enemies = [player("real", tier="GOLD")] + [{**player(f"bot{i}"), "has_data": False, "rank": {"tier": "UNRANKED"},
+                                                "recent_wr": 0.0, "kda_ratio": 0.0} for i in range(4)]
+    tb = calculate_team_balance(allies, enemies)
+    assert tb["known_players"] == {"allies": 5, "enemies": 1}
+    assert tb["key_players"]["enemy_threat"]["name"] == "real"
+    assert tb["enemies_stats"]["avg_winrate"] == 50.0
+
+
+def test_no_known_players_means_no_key_players_and_warning():
+    blank = {"has_data": False, "rank": {"tier": "UNRANKED"}, "recent_wr": 0.0, "kda_ratio": 0.0, "badges": [],
+             "champion_id": 99, "champion_name": "X", "assigned_position": "", "name": "Bot"}
+    tb = calculate_team_balance([dict(blank)], [dict(blank)])
+    assert tb["key_players"] == {"ally_mvp": None, "enemy_threat": None}
+    assert "poco fiable" in tb["verdict_desc"]

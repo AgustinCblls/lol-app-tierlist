@@ -13,7 +13,7 @@ import sys
 import json
 import threading
 import requests
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -109,8 +109,9 @@ class DataDragon:
         with self._refresh_lock:
             try:
                 latest = requests.get(f"{DDRAGON_URL}/api/versions.json", timeout=5).json()[0]
-                # Las cachés antiguas no traen objetos: en ese caso se vuelve a descargar el parche
-                if latest == self._data["version"] and self._data["items"]:
+                # Las cachés antiguas no traen objetos (o no los clasifican): se vuelve a descargar el parche
+                items_ok = self._data["items"] and "complete" in next(iter(self._data["items"].values()))
+                if latest == self._data["version"] and items_ok:
                     return True
                 cdn = f"{DDRAGON_URL}/cdn/{latest}/data/en_US"
                 champions = requests.get(f"{cdn}/champion.json", timeout=10).json()["data"]
@@ -126,10 +127,7 @@ class DataDragon:
                     "runes": {},
                     "spells": {s["key"]: {"id": s["id"], "name": s["name"]} for s in spells.values()},
                     "shards": self._fetch_shards(),
-                    "items": {k: {"name": i.get("name", ""),
-                                  "purchasable": bool(i.get("gold", {}).get("purchasable", False)),
-                                  "sr": bool(i.get("maps", {}).get("11", False))}
-                              for k, i in items.items() if k.isdigit()},
+                    "items": {k: self._item_entry(i) for k, i in items.items() if k.isdigit()},
                 }
                 for style in styles:
                     data["styles"][style["id"]] = {"name": style["name"], "icon": style["icon"]}
@@ -144,6 +142,23 @@ class DataDragon:
             self._set_data(data)
             log.info(f"Datos de Data Dragon actualizados al parche {latest}")
             return True
+
+    @staticmethod
+    def _item_entry(item: Dict[str, Any]) -> Dict[str, Any]:
+        """Datos de un objeto de item.json: nombre, disponibilidad y si es un objeto final o unas botas."""
+        tags = item.get("tags", [])
+        gold = item.get("gold", {})
+        purchasable = bool(gold.get("purchasable", False)) and item.get("inStore", True) is not False
+        is_boots = "Boots" in tags and bool(item.get("from"))  # botas mejoradas (no las básicas)
+        is_final = (not item.get("into") and gold.get("total", 0) >= 1000
+                    and not item.get("requiredChampion") and "Consumable" not in tags and "Trinket" not in tags)
+        return {
+            "name": item.get("name", ""),
+            "purchasable": purchasable,
+            "sr": bool(item.get("maps", {}).get("11", False)),
+            "complete": bool(is_final or is_boots),
+            "boots": is_boots,
+        }
 
     @staticmethod
     def _fetch_shards() -> Dict[int, Dict[str, str]]:
@@ -247,6 +262,30 @@ class DataDragon:
             return True
         item = self._data["items"].get(_to_int(item_id))
         return bool(item and item["purchasable"] and item["sr"])
+
+    def completed_items(self) -> List[Dict[str, Any]]:
+        """Objetos finales y botas que se pueden comprar en la Grieta en este parche (para la IA)."""
+        # Hay variantes del mismo objeto con IDs especiales (p. ej. 3001 y 223001): se queda el ID normal
+        by_name: Dict[str, Dict[str, Any]] = {}
+        for item_id in sorted(self._data["items"]):
+            item = self._data["items"][item_id]
+            if item.get("complete") and item["purchasable"] and item["sr"]:
+                by_name.setdefault(item["name"], {"id": item_id, "name": item["name"], "boots": item.get("boots", False)})
+        return sorted(by_name.values(), key=lambda i: i["name"])
+
+    def item_id_by_name(self, name: Any) -> Optional[int]:
+        """ID de un objeto disponible en la Grieta a partir de su nombre en inglés (ignora mayúsculas y signos)."""
+        wanted = _normalize(name)
+        if not wanted:
+            return None
+        for item_id in sorted(self._data["items"]):
+            item = self._data["items"][item_id]
+            if _normalize(item["name"]) == wanted and item["purchasable"] and item["sr"]:
+                return item_id
+        return None
+
+    def item_icon_url(self, item_id: Any) -> str:
+        return f"{DDRAGON_URL}/cdn/{self.version}/img/item/{_to_int(item_id)}.png"
 
     def item_name(self, item_id: Any) -> Optional[str]:
         item = self._data["items"].get(_to_int(item_id))

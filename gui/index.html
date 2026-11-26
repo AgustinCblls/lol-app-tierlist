@@ -12,6 +12,9 @@
     <link rel="stylesheet" href="css/team-balance.css">
     <link rel="stylesheet" href="css/profile.css">
     <link rel="stylesheet" href="css/postgame.css">
+    <link rel="stylesheet" href="css/gameplan.css">
+    <link rel="stylesheet" href="css/riotkey.css">
+    <link rel="stylesheet" href="css/picks.css">
 </head>
 <body>
     <!-- Encabezado Superior -->
@@ -226,7 +229,31 @@
                     <h2 style="font-size: 18px; font-weight: 700;">Scouting de Partida en Tiempo Real</h2>
                     <p style="font-size: 12px; color: #94a3b8;" id="scoutPhaseSubtitle">Monitoreando Selección de Campeones y Pantalla de Carga...</p>
                 </div>
-                <button class="btn-primary" style="width: auto; padding: 8px 18px;" id="refreshLobbyBtn">Actualizar Partida</button>
+                <div style="display: flex; gap: 8px;">
+                    <button class="rk-btn" id="aiKeyBtn" title="Configurar la IA de la estrategia (Gemini o Claude)">🧠 IA</button>
+                    <button class="rk-btn" id="riotKeyBtn" title="Configurar la API key de Riot">🔑 Riot API</button>
+                    <button class="btn-primary" style="width: auto; padding: 8px 18px;" id="refreshLobbyBtn">Actualizar Partida</button>
+                </div>
+            </div>
+
+            <!-- Configuración de la IA de la estrategia (Gemini o Claude) -->
+            <div id="aiKeyPanel" class="rk-panel" style="display: none;">
+                <div class="rk-status" id="aiKeyStatusText">Comprobando...</div>
+                <div class="rk-form">
+                    <input type="password" id="aiKeyInput" placeholder="API key de Gemini o de Anthropic (sk-ant-...)" autocomplete="off">
+                    <button class="gp-btn" id="aiKeySaveBtn">Guardar</button>
+                </div>
+                <div class="rk-help">Con ella, al llegar a la selección de campeones la IA escribe un plan para tu partida. La key de Gemini se crea gratis en aistudio.google.com (con límites de uso); la de Claude en console.anthropic.com (de pago). Se guarda solo en tu config.json local.</div>
+            </div>
+
+            <!-- Configuración de la API key de Riot -->
+            <div id="riotKeyPanel" class="rk-panel" style="display: none;">
+                <div class="rk-status" id="riotKeyStatusText">Comprobando...</div>
+                <div class="rk-form">
+                    <input type="password" id="riotKeyInput" placeholder="RGAPI-..." autocomplete="off">
+                    <button class="gp-btn" id="riotKeySaveBtn">Guardar</button>
+                </div>
+                <div class="rk-help">Se consigue en developer.riotgames.com. Las keys de desarrollo caducan cada 24 h; una «Personal API Key» (se pide en el mismo portal) no caduca. Se guarda solo en tu config.json local. Guardar vacío la quita.</div>
             </div>
 
             <div id="scoutPhaseAlert" style="display: none; background: #1e293b; border-left: 4px solid #38bdf8; padding: 10px 16px; border-radius: 6px; margin-bottom: 16px; font-size: 13px;">
@@ -241,6 +268,12 @@
                 </div>
 
                 <div id="scoutActiveContent" style="display: none;">
+                    <!-- Asesor de picks (solo en la selección de campeones) -->
+                    <div id="pickAdvisorCard" class="gp-card pk-card" style="display: none;"></div>
+
+                    <!-- Estrategia de partida generada por Claude -->
+                    <div id="gamePlanCard" class="gp-card" style="display: none;"></div>
+
                     <!-- Panel Panorámico de Balance de Equipos y Predicción de Victoria -->
                     <div id="teamBalanceContainer" style="display: none; margin-bottom: 22px;"></div>
 
@@ -331,6 +364,7 @@
                             <span class="profile-level-badge" id="profileLevel">Nv. --</span>
                         </div>
                         <p style="font-size: 12px; color: #94a3b8; margin-top: 2px;">Estadísticas de Ranked, Campeones más jugados e Historial de Partidas</p>
+                        <p class="cache-note" id="profileCacheNote" style="display: none;"></p>
                     </div>
                 </div>
                 <div style="display: flex; gap: 10px;">
@@ -431,5 +465,8 @@
     <script src="js/matchups.js"></script>
     <script src="js/profile.js"></script>
     <script src="js/postgame.js"></script>
+    <script src="js/gameplan.js"></script>
+    <script src="js/riotkey.js"></script>
+    <script src="js/picks.js"></script>
 </body>
 </html>

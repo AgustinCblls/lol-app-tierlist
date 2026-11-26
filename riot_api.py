@@ -74,6 +74,8 @@ class RiotAPIClient:
             "Accept": "application/json"
         })
         self._limiters: Dict[str, RateLimiter] = {}
+        # True tras un 401/403: la key es inválida o caducó (las de desarrollo duran 24 h)
+        self.key_invalid = False
         self._limiters_lock = threading.Lock()
         # Las partidas terminadas no cambian: se cachean en memoria para no gastar cuota
         self._match_cache = TTLCache(ttl_seconds=6 * 3600, max_entries=300)
@@ -105,11 +107,14 @@ class RiotAPIClient:
                 return None
 
             if res.status_code == 200:
+                self.key_invalid = False
                 return res.json()
             if res.status_code == 404:
                 return None
-            if res.status_code == 403:
-                log.error("Error 403: la API Key de Riot es inválida o expiró (las de desarrollo duran 24 h).")
+            if res.status_code in (401, 403):
+                log.error("Error %s: la API Key de Riot es inválida o expiró (las de desarrollo duran 24 h).",
+                          res.status_code)
+                self.key_invalid = True
                 return None
             if res.status_code == 429 and attempt < self.MAX_RETRIES_429:
                 retry_after = float(res.headers.get("Retry-After", "1") or 1)
@@ -122,6 +127,11 @@ class RiotAPIClient:
             log.warning("Error Riot API (%s) en %s", res.status_code, endpoint)
             return None
         return None
+
+    def validate(self) -> bool:
+        """Comprueba la key con un endpoint barato (estado del servidor). False si es inválida o no hay red."""
+        self.key_invalid = False
+        return self._get(self.platform, "/lol/status/v4/platform-data") is not None
 
     def get_account_by_riot_id(self, game_name: str, tag_line: str) -> Optional[Dict[str, Any]]:
         """

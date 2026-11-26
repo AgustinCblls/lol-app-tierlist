@@ -1,0 +1,49 @@
+/* API key de Riot (pestaña Scouting) */
+.rk-btn {
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    color: #cbd5e1;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 8px 14px;
+    cursor: pointer;
+}
+
+.rk-btn:hover { border-color: #64748b; }
+.rk-btn.rk-ok { border-color: #22c55e; color: #86efac; }
+.rk-btn.rk-bad { border-color: #ef4444; color: #fca5a5; }
+
+.rk-panel {
+    background: #111827;
+    border: 1px solid #1f293d;
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 16px;
+}
+
+.rk-status {
+    font-size: 13px;
+    color: #e2e8f0;
+}
+
+.rk-form {
+    display: flex;
+    gap: 8px;
+    margin: 10px 0 8px;
+}
+
+.rk-form input {
+    flex: 1;
+    background: #0b0e14;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    color: #e2e8f0;
+    padding: 8px 10px;
+    font-size: 12px;
+}
+
+.rk-help {
+    font-size: 11px;
+    color: #64748b;
+}

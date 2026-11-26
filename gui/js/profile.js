@@ -45,6 +45,7 @@ function loadUserProfile() {
         cachedProfileData = data;
         if (emptyState) emptyState.style.display = 'none';
         if (mainContent) mainContent.style.display = 'grid';
+        renderProfileCacheNote(data);
 
         renderProfileData(data);
         loadPostGameAutopsy();
@@ -53,6 +54,20 @@ function loadUserProfile() {
         if (emptyState) emptyState.style.display = 'block';
         if (mainContent) mainContent.style.display = 'none';
     });
+}
+
+// Aviso de "perfil guardado" cuando el cliente está cerrado, u hora de la última actualización
+function renderProfileCacheNote(data) {
+    const note = document.getElementById('profileCacheNote');
+    if (!note) return;
+    if (data.from_cache) {
+        note.className = 'cache-note offline';
+        note.innerText = `📦 Cliente de LoL cerrado: mostrando tu perfil guardado ${formatSavedAt(data.saved_at)}. Abre el cliente y pulsa «Actualizar Perfil» para refrescarlo.`;
+    } else {
+        note.className = 'cache-note';
+        note.innerText = `✅ Actualizado ${formatSavedAt(data.saved_at)}`;
+    }
+    note.style.display = data.saved_at ? 'block' : 'none';
 }
 
 function renderProfileData(data) {

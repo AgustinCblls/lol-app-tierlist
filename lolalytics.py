@@ -669,7 +669,8 @@ class LolalyticsClient:
         - best: Los 5 campeones a los que más destroza (Mejores Matchups / Presas Fáciles)
         """
         lane = normalize_lane(lane)
-        return self._cached(f"counters:{champion_name.lower()}:{lane or 'all'}",
+        # "counters2": incluye todos los matchups (las entradas antiguas de la caché solo traían 5 y 5)
+        return self._cached(f"counters2:{champion_name.lower()}:{lane or 'all'}",
                             lambda: self._fetch_champion_counters(champion_name, lane))
 
     def _fetch_champion_counters(self, champion_name: str, lane: Optional[str]) -> Dict[str, Any]:
@@ -724,7 +725,9 @@ class LolalyticsClient:
             "champion": champion_name,
             "lane": lane or "all",
             "worst": worst,
-            "best": best
+            "best": best,
+            # Winrate de champion_name contra cada rival (nombre -> datos), para el asesor de picks
+            "matchups": {p["name"]: {"winrate": p["winrate"], "games": p["games"]} for p in parsed},
         }
         return result
 

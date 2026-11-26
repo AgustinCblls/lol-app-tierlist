@@ -250,6 +250,10 @@ class LCUConnector:
 
             session = requests.Session()
             session.verify = False
+            # El scouting consulta a varios jugadores en paralelo: más conexiones que el valor por defecto (10)
+            adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=20)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
             auth_token = base64.b64encode(f"riot:{password}".encode()).decode()
             session.headers.update({
                 "Authorization": f"Basic {auth_token}",
@@ -512,6 +516,43 @@ class LCUConnector:
             return ok
         except Exception as e:
             log.warning(f"Error al inyectar Item Sets: {e}")
+            return False
+
+    def inject_custom_item_set(self, champion_name: str, champion_id: int, title_prefix: str,
+                               title: str, blocks: List[Dict[str, Any]]) -> bool:
+        """
+        Inyecta un Item Set propio (por ejemplo, la build de la IA). Reemplaza los sets anteriores
+        de ese campeón que empiecen por title_prefix y no toca ningún otro.
+        """
+        blocks = [b for b in blocks if b.get("items")]
+        if not blocks:
+            return False
+        item_set = {
+            "title": title,
+            "associatedChampions": [champion_id] if champion_id else [],
+            "associatedMaps": [11],
+            "map": "any",
+            "mode": "any",
+            "preferredItemSlots": [],
+            "sortrank": 0,  # primero en el desplegable de la tienda
+            "startedFrom": "blank",
+            "type": "custom",
+            "blocks": blocks,
+        }
+        try:
+            summoner = self.get_current_summoner()
+            if not summoner or not summoner.get("summonerId"):
+                return False
+            sum_id = summoner["summonerId"]
+            existing = self.request("GET", f"/lol-item-sets/v1/item-sets/{sum_id}/sets") or {"itemSets": []}
+            existing["itemSets"] = [s for s in existing.get("itemSets", [])
+                                    if not str(s.get("title", "")).startswith(title_prefix)] + [item_set]
+            ok = bool(self.request("PUT", f"/lol-item-sets/v1/item-sets/{sum_id}/sets", json=existing))
+            if ok:
+                log.info("Item Set «%s» inyectado", title)
+            return ok
+        except Exception as e:
+            log.error("Error inyectando el Item Set «%s»: %s", title, e)
             return False
 
     def inject_item_set_for_champion(self, champion_name: str, champion_id: int, build_data: Dict[str, Any], role_name: str = "") -> bool:

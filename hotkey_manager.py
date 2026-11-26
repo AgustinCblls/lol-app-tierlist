@@ -22,6 +22,46 @@ WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
 WM_USER = 0x0400
 WM_RELOAD_HOTKEY = WM_USER + 101
+WM_HOOK_HOTKEY = WM_USER + 102
+
+# Hook de teclado de bajo nivel
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x0105
+VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN = 0x10, 0x11, 0x12, 0x5B, 0x5C
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+LRESULT = ctypes.c_ssize_t
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+user32.SetWindowsHookExW.restype = wintypes.HHOOK
+user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+user32.CallNextHookEx.restype = LRESULT
+user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+
+def _pressed(vk: int) -> bool:
+    return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+def current_modifiers() -> int:
+    """Modificadores pulsados ahora mismo, con los mismos flags que RegisterHotKey."""
+    mods = 0
+    if _pressed(VK_CONTROL):
+        mods |= MOD_CONTROL
+    if _pressed(VK_MENU):
+        mods |= MOD_ALT
+    if _pressed(VK_SHIFT):
+        mods |= MOD_SHIFT
+    if _pressed(VK_LWIN) or _pressed(VK_RWIN):
+        mods |= MOD_WIN
+    return mods
 
 HOTKEY_ID = 1
 
@@ -61,12 +101,16 @@ def parse_combo(combo_str: str) -> Tuple[int, int]:
 
 class GlobalHotkeyManager:
     """
-    Administrador de atajos globales nativo Win32 usando RegisterHotKey y cola de mensajes.
-    
-    100% COMPLIANT CON RIOT GAMES & VANGUARD:
-    - No utiliza bucles continuos de GetAsyncKeyState (que son alertados por la heurística de Vanguard).
-    - Basado en eventos puros del sistema operativo mediante GetMessageW en hilo independiente.
-    - Consumo de CPU exactamente 0% en reposo.
+    Atajo global de Windows por eventos (sin bucles de sondeo, 0% de CPU en reposo).
+
+    Dos vías en el mismo hilo de mensajes:
+    - Hook de teclado de bajo nivel (WH_KEYBOARD_LL), la principal. Es la técnica que usan Discord
+      (pulsar para hablar), OBS y otros overlays, y recibe la tecla aunque el juego tenga el foco.
+      Con la partida de LoL en primer plano, RegisterHotKey no llegaba a dispararse (los juegos
+      suelen registrar el teclado con RIDEV_NOHOTKEYS, que desactiva esos atajos).
+    - RegisterHotKey como respaldo si el hook no se puede instalar, y para comprobar que la
+      combinación no la usa otra aplicación.
+    El callback se ejecuta en otro hilo: el hook debe responder enseguida o Windows lo desactiva.
     """
     # RegisterHotKey se queda con la combinación en todo Windows: evitar atajos
     # de uso común como Ctrl+X (Cortar)
@@ -83,6 +127,9 @@ class GlobalHotkeyManager:
         self._pending_hotkey: Optional[Tuple[str, int, int]] = None
         self._reload_done = threading.Event()
         self._reload_ok = False
+        self._hook = None
+        self._hook_proc = None  # referencia viva al callback de ctypes
+        self._combo_down = False
 
         self.thread = threading.Thread(target=self._msg_loop, daemon=True)
         self.thread.start()
@@ -128,43 +175,79 @@ class GlobalHotkeyManager:
     def get_current_hotkey(self) -> str:
         return self.current_hotkey
 
+    def _fire(self):
+        """Ejecuta el callback fuera del hilo de mensajes (el hook no puede bloquearse)."""
+        def run():
+            try:
+                self.callback()
+            except Exception as e:
+                log.warning(f"Error ejecutando callback de atajo: {e}")
+        threading.Thread(target=run, daemon=True, name="hotkey-callback").start()
+
+    def _hook_callback(self, n_code, w_param, l_param):
+        if n_code == 0 and self.vk:
+            info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+            if info.vkCode == self.vk:
+                if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    wanted = self.modifiers & ~MOD_NOREPEAT
+                    if current_modifiers() == wanted:
+                        if not self._combo_down:  # ignorar la repetición al mantener pulsado
+                            self._combo_down = True
+                            user32.PostThreadMessageW(self.thread_id, WM_HOOK_HOTKEY, 0, 0)
+                        return 1  # la combinación es del atajo: no llega a la otra aplicación
+                elif w_param in (WM_KEYUP, WM_SYSKEYUP) and self._combo_down:
+                    self._combo_down = False
+                    return 1
+        return user32.CallNextHookEx(self._hook, n_code, w_param, l_param)
+
+    def _install_hook(self) -> bool:
+        self._hook_proc = HOOKPROC(self._hook_callback)
+        self._hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hook_proc, kernel32.GetModuleHandleW(None), 0)
+        if not self._hook:
+            log.warning("No se pudo instalar el hook de teclado; se usa solo RegisterHotKey "
+                        "(el atajo puede no funcionar con el juego en primer plano).")
+            return False
+        return True
+
     def _msg_loop(self):
-        """Hilo dedicado con bomba de mensajes Win32 para RegisterHotKey."""
+        """Hilo dedicado con bomba de mensajes Win32 para el hook y RegisterHotKey."""
         self.thread_id = kernel32.GetCurrentThreadId()
 
         # Registrar atajo inicial
         success = user32.RegisterHotKey(None, HOTKEY_ID, self.modifiers, self.vk)
-        if success:
-            log.info(f"Atajo global activo vía RegisterHotKey (Win32 Event): {self.current_hotkey.upper()}")
+        hooked = self._install_hook()
+        if success or hooked:
+            log.info(f"Atajo global activo: {self.current_hotkey.upper()} "
+                     f"(hook de teclado: {'sí' if hooked else 'no'}, RegisterHotKey: {'sí' if success else 'no'})")
         else:
-            log.warning(f"Advertencia: No se pudo registrar {self.current_hotkey.upper()} vía RegisterHotKey (¿ya en uso?).")
+            log.warning(f"Advertencia: No se pudo activar el atajo {self.current_hotkey.upper()}.")
 
         self.ready_event.set()
 
         msg = wintypes.MSG()
         # GetMessageW bloquea sin uso de CPU hasta que Windows entrega un mensaje
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-            if msg.message == WM_HOTKEY:
-                try:
-                    self.callback()
-                except Exception as e:
-                    log.warning(f"Error ejecutando callback de atajo: {e}")
+            if msg.message in (WM_HOTKEY, WM_HOOK_HOTKEY):
+                self._fire()
             elif msg.message == WM_RELOAD_HOTKEY and self._pending_hotkey:
                 combo_str, mods, vk = self._pending_hotkey
                 user32.UnregisterHotKey(None, HOTKEY_ID)
                 if user32.RegisterHotKey(None, HOTKEY_ID, mods, vk):
                     self.current_hotkey, self.modifiers, self.vk = combo_str, mods, vk
+                    self._combo_down = False
                     self._reload_ok = True
                 else:
                     # Combinación ocupada: volver a registrar el atajo anterior
                     user32.RegisterHotKey(None, HOTKEY_ID, self.modifiers, self.vk)
                     self._reload_ok = False
                 self._reload_done.set()
-            
+
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
         user32.UnregisterHotKey(None, HOTKEY_ID)
+        if self._hook:
+            user32.UnhookWindowsHookEx(self._hook)
 
     def stop(self):
         """Detiene el listener cerrando la cola de mensajes."""

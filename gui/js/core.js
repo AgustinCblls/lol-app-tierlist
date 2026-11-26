@@ -4,6 +4,8 @@ let currentBuildRole = 'all';
 let currentLoadedBuild = null;
 let autoRunesEnabled = true;
 let lastScoutedPhase = null;
+let champSelectTicks = 0;
+let inGameTicks = 0;
 let activeHotkey = null;
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -17,12 +19,16 @@ document.addEventListener('DOMContentLoaded', () => {
     initMatchupSearch();
     initProfile();
     initDelegatedActions();
+    initRiotKey();
+    initAiKey();
 
     // Esperar a que la API de PyWebView este disponible
     window.addEventListener('pywebviewready', () => {
         console.log("[+] PyWebView API conectado exitosamente.");
         loadTierlist('all');
         checkLoLStatus();
+        loadRiotKeyStatus();
+        loadAiKeyStatus();
 
         if (window.pywebview.api.get_configured_hotkey) {
             window.pywebview.api.get_configured_hotkey().then(savedKey => {
@@ -38,6 +44,18 @@ document.addEventListener('DOMContentLoaded', () => {
         setInterval(checkLoLStatus, 3000);
     });
 });
+
+// Fecha de un guardado (epoch en segundos): "hoy 23:10", "ayer 18:02" o "24/11 18:02"
+function formatSavedAt(epochSeconds) {
+    if (!epochSeconds) return '';
+    const d = new Date(epochSeconds * 1000);
+    const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const today = new Date();
+    const yesterday = new Date(today); yesterday.setDate(today.getDate() - 1);
+    if (d.toDateString() === today.toDateString()) return `hoy ${time}`;
+    if (d.toDateString() === yesterday.toDateString()) return `ayer ${time}`;
+    return `${d.toLocaleDateString([], { day: '2-digit', month: '2-digit' })} ${time}`;
+}
 
 // Escapa texto externo (nombres de jugadores, datos de Lolalytics, errores) antes de insertarlo con innerHTML
 function escapeHtml(value) {
@@ -56,7 +74,7 @@ function initDelegatedActions() {
         const el = e.target.closest('[data-action]');
         if (!el) return;
         if (el.dataset.action === 'open-build') {
-            switchToBuild(el.dataset.champ);
+            switchToBuild(el.dataset.champ, el.dataset.role || 'all');
         } else if (el.dataset.action === 'compare') {
             directCompareFromCounter(el.dataset.myChamp, el.dataset.enemyChamp);
         }

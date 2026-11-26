@@ -11,14 +11,18 @@ import webview
 
 from app_logging import setup_logging
 from cache import TTLCache
+from config import set_setting
 from ddragon import get_ddragon
+from game_plan import GamePlanService
 from hotkey_manager import GlobalHotkeyManager
 from lcu_connector import LCUConnector, EVENT_CHAMP_SELECT, EVENT_GAMEFLOW_PHASE
 from lolalytics import LolalyticsClient
+from pick_advisor import PickAdvisor
 from postgame_service import PostGameService
 from profile_service import ProfileService
 from roles import normalize_lane
 from scout import ScoutService, IN_GAME_PHASES
+from snapshots import SnapshotStore
 
 log = logging.getLogger("app")
 
@@ -43,6 +47,25 @@ class AppAPI:
         self._scout = ScoutService(lcu=self._lcu, lolalytics=self._lolalytics)
         self._profile_service = ProfileService(self._lcu)
         self._postgame_service = PostGameService(self._lcu)
+        # La IA parte de la build de Lolalytics de tu campeón para recomendar objetos según los rivales
+        self._game_plan = GamePlanService(
+            build_provider=lambda champ, role: self._lolalytics.get_champion_build(champ, lane=normalize_lane(role)))
+        # Último resultado del scouting: la estrategia se genera a partir de él sin volver a escanear
+        self._last_scout: Optional[Dict[str, Any]] = None
+        self._last_plan: Optional[Dict[str, Any]] = None
+        # Asesor de picks: listas locales al instante; la IA se pide en segundo plano por estado del draft
+        self._pick_advisor = PickAdvisor(self._lcu, self._lolalytics)
+        self._pick_ai: Dict[str, Dict[str, Any]] = {}   # draft_key -> respuesta de la IA
+        self._pick_ai_pending: set = set()
+        self._pick_ai_errors: Dict[str, Dict[str, Any]] = {}  # draft_key -> último error (el botón reintenta)
+        self._pick_lock = threading.Lock()
+        self._pick_session = None        # gameId de la selección de campeones actual
+        self._pick_auto_done = False     # la IA automática ya se pidió en tu turno de esta selección
+        # Últimas vistas guardadas en disco: se muestran con el cliente cerrado o al terminar la partida
+        self._profile_snapshot = SnapshotStore("last_profile")
+        self._postgame_snapshot = SnapshotStore("last_postgame")
+        self._game_snapshot = SnapshotStore("last_game")
+        self._showing_last_game = False
         self._auto_runes_enabled = True
         self._last_applied_champ_id: Optional[int] = None
         self._window = None
@@ -87,12 +110,88 @@ class AppAPI:
         user32.EnumWindows(WNDENUMPROC(enum_wnd), 0)
         return found[0] if found else 0
 
+    def _on_ui_thread(self, fn) -> bool:
+        """Ejecuta fn en el hilo de la interfaz (WinForms). False si no se pudo."""
+        try:
+            from webview.platforms import winforms
+            form = winforms.BrowserView.instances.get(self._window.uid) if self._window else None
+            if form is None:
+                return False
+            form.Invoke(winforms.Func[winforms.Type](lambda: fn(form, winforms)))
+            return True
+        except Exception as e:
+            log.debug("No se pudo ejecutar en el hilo de la interfaz: %s", e)
+            return False
+
+    @staticmethod
+    def _restore_and_repaint(form, winforms):
+        """
+        Restaura el formulario desde su propio hilo y fuerza el repintado del WebView2: al restaurar
+        una ventana minimizada, el WebView2 se quedaba en negro hasta recibir un clic.
+        """
+        if form.WindowState == winforms.WinForms.FormWindowState.Minimized:
+            form.WindowState = winforms.WinForms.FormWindowState.Normal
+        form.Activate()
+        control = getattr(getattr(form, "browser", None), "webview", None)
+        if control is not None:
+            control.Visible = False
+            control.Visible = True
+            control.Focus()
+
+    @staticmethod
+    def _minimize(form, winforms):
+        form.WindowState = winforms.WinForms.FormWindowState.Minimized
+
+    @staticmethod
+    def _force_foreground(hwnd: int) -> str:
+        """
+        Pone la ventana en primer plano aunque otra aplicación (el juego) tenga el foco.
+        Windows bloquea que un proceso le quite el foco a otro, así que se escalan tres métodos
+        (los mismos que usa AutoHotkey) y se devuelve el que funcionó, para el log:
+        1. SetForegroundWindow enganchado a la cola de entrada de la ventana activa (AttachThreadInput).
+        2. SwitchToThisWindow, la función que usa el propio Alt+Tab.
+        3. Una pulsación de Alt sintética, que desbloquea el cambio de foco.
+        """
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        def is_front() -> bool:
+            return user32.GetForegroundWindow() == hwnd
+
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        # TOPMOST solo un instante para pasar por encima del juego sin quedar "siempre encima"
+        user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW)
+        try:
+            foreground = user32.GetForegroundWindow()
+            fg_thread = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+            my_thread = kernel32.GetCurrentThreadId()
+            attached = bool(fg_thread and fg_thread != my_thread and user32.AttachThreadInput(my_thread, fg_thread, True))
+            try:
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                if attached:
+                    user32.AttachThreadInput(my_thread, fg_thread, False)
+            if is_front():
+                return "AttachThreadInput"
+
+            user32.SwitchToThisWindow(hwnd, True)
+            time.sleep(0.05)
+            if is_front():
+                return "SwitchToThisWindow"
+
+            VK_MENU, KEYEVENTF_KEYUP = 0x12, 0x0002
+            user32.keybd_event(VK_MENU, 0, 0, 0)
+            user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.05)
+            return "Alt" if is_front() else "ninguno"
+        finally:
+            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW)
+
     def toggle_main_window(self):
-        """
-        Trae la ventana al frente por encima del juego o la minimiza si ya está activa.
-        Se pone TOPMOST solo un instante para pasar por encima del juego en modo sin bordes y
-        luego se quita: así la ventana no queda "siempre encima" de todo lo demás.
-        """
+        """Trae la ventana al frente por encima del juego o la minimiza si ya está activa."""
         user32 = ctypes.windll.user32
         hwnd = self._find_main_hwnd()
         if not hwnd:
@@ -100,16 +199,15 @@ class AppAPI:
             return
 
         if user32.GetForegroundWindow() == hwnd and not user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, SW_MINIMIZE)
+            if not self._on_ui_thread(self._minimize):
+                user32.ShowWindow(hwnd, SW_MINIMIZE)
             log.info("Minimizando LoL Companion (volviendo al juego)")
             return
 
-        user32.AllowSetForegroundWindow(-1)
-        user32.ShowWindow(hwnd, SW_RESTORE)
-        user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW)
-        user32.SetForegroundWindow(hwnd)
-        user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW)
-        log.info("LoL Companion traído al frente")
+        method = self._force_foreground(hwnd)
+        self._on_ui_thread(self._restore_and_repaint)
+        log.info("LoL Companion traído al frente (método: %s, en primer plano: %s)",
+                 method, user32.GetForegroundWindow() == hwnd)
 
     def get_configured_hotkey(self) -> str:
         """Devuelve la tecla de acceso rápido configurada actualmente."""
@@ -284,15 +382,272 @@ class AppAPI:
 
     def get_lobby_scout(self, force: bool = False) -> Dict[str, Any]:
         """Scoutea a los jugadores de la partida activa (Champ Select o Pantalla de Carga / In-Game)."""
-        return self._scout.scout_active_match(force=force)
+        result = self._scout.scout_active_match(force=force)
+        status = result.get("status")
+
+        if status == "in_game":
+            # Se guarda la partida (y su estrategia, si ya la había) para seguir viéndola al terminar
+            previous = self._game_snapshot.load()
+            same_game = previous and previous["data"].get("game_key") == self._game_key(result)
+            plan = previous["data"].get("game_plan") if same_game else None
+            self._game_snapshot.save({**result, "game_key": self._game_key(result), "game_plan": plan})
+        elif status in ("idle", "disconnected"):
+            snapshot = self._game_snapshot.load()
+            if snapshot:
+                last = snapshot["data"]
+                self._last_scout = {**last, "status": "in_game"}
+                self._showing_last_game = True
+                return {**last, "status": "last_game", "live_status": status, "saved_at": snapshot["saved_at"]}
+
+        self._showing_last_game = False
+        self._last_scout = result
+        return result
+
+    @staticmethod
+    def _game_key(result: Dict[str, Any]) -> str:
+        """Identifica una partida por sus campeones (el ID de partida no siempre está disponible)."""
+        champs = sorted(str(p.get("champion_id") or p.get("champion_name")) for p in
+                        (result.get("allies") or []) + (result.get("enemies") or []))
+        return ",".join(champs)
+
+    def clear_last_game(self) -> bool:
+        """Descarta la última partida guardada en Scouting."""
+        self._game_snapshot.clear()
+        self._showing_last_game = False
+        self._last_scout = None
+        return True
+
+    def get_riot_api_status(self, validate: bool = False) -> Dict[str, Any]:
+        """Estado de la API key de Riot (configurada / válida / plataforma)."""
+        try:
+            return self._scout.riot_status(validate=validate)
+        except Exception:
+            log.exception("Error comprobando la API key de Riot")
+            return {"configured": bool(self._scout.riot_api), "valid": False, "platform": None}
+
+    def set_riot_api_key(self, api_key: str) -> Dict[str, Any]:
+        """Guarda la API key de Riot en la configuración de usuario (APPDATA), la aplica y la valida. Vacía = quitarla."""
+        api_key = (api_key or "").strip()
+        if api_key and (not api_key.startswith("RGAPI-") or any(c.isspace() for c in api_key)):
+            return {"configured": False, "valid": False, "platform": None,
+                    "message": "La key de Riot debe empezar por RGAPI-."}
+        set_setting("riot_api_key", api_key)
+        self._scout.set_api_key(api_key)
+        log.info("API key de Riot %s", "actualizada" if api_key else "eliminada")
+        return self.get_riot_api_status(validate=bool(api_key))
+
+    def get_game_plan(self, force: bool = False) -> Dict[str, Any]:
+        """Estrategia de partida (Gemini o Claude) para la partida que se acaba de scoutear."""
+        try:
+            if self._showing_last_game and not force:
+                # Partida terminada: se muestra la estrategia que tenía, sin pedir una nueva por su cuenta
+                snapshot = self._game_snapshot.load()
+                plan = snapshot["data"].get("game_plan") if snapshot else None
+                if plan:
+                    return {**plan, "cached": True}
+                return {"status": "waiting",
+                        "message": "La partida terminó. Pulsa «Generar ahora» si quieres la estrategia de esta composición."}
+
+            scout = self._last_scout or {}
+            in_game = scout.get("status") == "in_game"
+            if in_game and not force:
+                waiting = self._auto_plan_gate(scout)
+                if waiting:
+                    return waiting
+
+            result = self._game_plan.get_plan(self._last_scout, force=force)
+            if result.get("status") == "ok":
+                self._last_plan = result
+            if in_game and result.get("status") in ("ok", "error"):
+                self._plan_state(scout)["result"] = result
+            if result.get("status") == "ok" and in_game:
+                self._game_snapshot.update(game_plan={**{k: v for k, v in result.items() if k != "cached"},
+                                                      "roles": self._roles_signature(scout)})
+            return result
+        except Exception:
+            log.exception("Error generando la estrategia de partida")
+            return {"status": "error", "message": "Error inesperado al generar la estrategia."}
+
+    # Una sola consulta automática de estrategia por partida (cuota gratuita de Gemini). Si hay posiciones
+    # deducidas, se espera un poco a que el juego confirme las reales antes de gastarla.
+    POSITION_WAIT_SECONDS = 90
+
+    @staticmethod
+    def _roles_signature(scout: Dict[str, Any]) -> str:
+        return ",".join(sorted(f"{p.get('champion_name')}:{p.get('assigned_position') or p.get('position') or ''}"
+                               for p in (scout.get("allies") or []) + (scout.get("enemies") or [])))
+
+    def _plan_state(self, scout: Dict[str, Any]) -> Dict[str, Any]:
+        key = self._game_key(scout)
+        state = getattr(self, "_auto_plan", None)
+        if not state or state["game"] != key:
+            state = self._auto_plan = {"game": key, "seen": time.time(), "result": None}
+        return state
+
+    def _auto_plan_gate(self, scout: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Para los refrescos automáticos en partida: devuelve lo ya generado (o el error) sin volver a llamar
+        a la IA, o un "waiting" mientras se esperan las posiciones. None = se puede hacer la consulta.
+        """
+        state = self._plan_state(scout)
+        snapshot = self._game_snapshot.load()
+        stored = (snapshot["data"].get("game_plan")
+                  if snapshot and snapshot["data"].get("game_key") == state["game"] else None)
+        if stored:
+            roles_changed = bool(stored.get("roles")) and stored["roles"] != self._roles_signature(scout)
+            return {**stored, "cached": True, "roles_changed": roles_changed}
+        if state["result"] is not None:
+            return {**state["result"], "cached": True}  # error de la consulta de esta partida: se reintenta con el botón
+        players = (scout.get("allies") or []) + (scout.get("enemies") or [])
+        if any(p.get("position_inferred") for p in players) and time.time() - state["seen"] < self.POSITION_WAIT_SECONDS:
+            return {"status": "waiting",
+                    "message": "Esperando a que el juego confirme las posiciones de los rivales para generar la "
+                               "estrategia (una sola consulta por partida). Pulsa «Generar ahora» si no quieres esperar."}
+        return None
+
+    def _current_plan(self) -> Optional[Dict[str, Any]]:
+        """Última estrategia mostrada: la de la partida actual o, si terminó, la guardada."""
+        if self._showing_last_game:
+            snapshot = self._game_snapshot.load()
+            return snapshot["data"].get("game_plan") if snapshot else None
+        return getattr(self, "_last_plan", None)
+
+    def inject_ai_item_set(self) -> Dict[str, Any]:
+        """Inyecta en la tienda del juego la build que recomendó la IA (botas, core y situacionales)."""
+        plan = self._current_plan()
+        items = (plan or {}).get("items")
+        scout = self._last_scout or {}
+        me = next((p for p in scout.get("allies") or [] if p.get("is_me")), None)
+        if not items or not me or not me.get("champion_name"):
+            return {"ok": False, "message": "No hay una build de la IA para inyectar."}
+
+        champ = me["champion_name"]
+        enemies = ", ".join(e.get("champion_name") for e in scout.get("enemies") or [] if e.get("champion_name"))
+        entry = lambda item: {"id": str(item["id"]), "count": 1}
+        blocks = []
+        if items.get("boots"):
+            blocks.append({"type": f"Botas (IA): {items['boots'].get('reason', '')}"[:120], "items": [entry(items["boots"])]})
+        if items.get("core"):
+            blocks.append({"type": "Core (IA)", "items": [entry(i) for i in items["core"]]})
+        if items.get("situational"):
+            blocks.append({"type": f"Situacionales vs {enemies}"[:120], "items": [entry(i) for i in items["situational"]]})
+        title_prefix = f"IA - {champ}"
+        ok = self._lcu.inject_custom_item_set(champ, self._lcu.get_champion_id(champ) or 0,
+                                              title_prefix, f"{title_prefix} vs {enemies}"[:75], blocks)
+        return {"ok": ok, "message": "Build de la IA añadida a la tienda (tecla P)." if ok
+                else "No se pudo inyectar: ¿está abierto el cliente de LoL?"}
+
+    def get_pick_advice(self, force_ai: bool = False) -> Dict[str, Any]:
+        """
+        Recomendaciones de pick para la selección de campeones actual: dos listas locales (meta y tu pool)
+        y, si ya está, el análisis de la IA para este estado del draft. La IA se pide sola una vez, al llegar
+        tu turno (o con force_ai, el botón) y llega en segundo plano: la interfaz consulta cada pocos segundos.
+        Mientras se genera un análisis nuevo se sigue mostrando el último (ai_previous).
+        """
+        session = self._lcu.get_champ_select_session()
+        if not session:
+            return {"status": "idle"}
+        try:
+            advice = self._pick_advisor.analyze(session)
+        except Exception:
+            log.exception("Error calculando las recomendaciones de pick")
+            return {"status": "error", "message": "No se pudieron calcular las recomendaciones."}
+        if advice.get("status") != "ok":
+            return advice
+
+        key = advice["draft_key"]
+        session_id = session.get("gameId") or "-"
+        with self._pick_lock:
+            if session_id != self._pick_session:
+                # Nueva selección de campeones: nada de análisis de drafts anteriores
+                self._pick_session, self._pick_auto_done = session_id, False
+                self._pick_ai, self._pick_ai_errors = {}, {}
+            auto = bool(advice.get("auto_ai")) and not self._pick_auto_done
+            want_ai = (force_ai or auto) and self._game_plan.is_configured()
+            if want_ai and auto:
+                self._pick_auto_done = True
+            if force_ai:
+                self._pick_ai_errors.pop(key, None)
+            if want_ai and key not in self._pick_ai and key not in self._pick_ai_pending and key not in self._pick_ai_errors:
+                self._pick_ai_pending.add(key)
+                threading.Thread(target=self._run_pick_ai, args=(key, advice, session_id), daemon=True,
+                                 name="pick-ai").start()
+            advice["ai"] = self._pick_ai.get(key)
+            advice["ai_pending"] = key in self._pick_ai_pending
+            advice["ai_error"] = self._pick_ai_errors.get(key)
+            if advice["ai"] is None and self._pick_ai:
+                # Mientras llega la del estado nuevo, se muestra la anterior marcada como desactualizada
+                latest = max(self._pick_ai.values(), key=lambda r: r.get("generated_at", 0))
+                advice["ai_previous"] = latest
+        advice["ai_configured"] = self._game_plan.is_configured()
+        return advice
+
+    def _run_pick_ai(self, key: str, advice: Dict[str, Any], session_id: Any = None):
+        try:
+            result = self._game_plan.suggest_picks(advice)
+        except Exception:
+            log.exception("Error pidiendo los picks a la IA")
+            result = {"status": "error", "message": "Error inesperado al analizar los picks."}
+        with self._pick_lock:
+            self._pick_ai_pending.discard(key)
+            if session_id is not None and session_id != self._pick_session:
+                return  # respuesta de una selección de campeones que ya terminó
+            if result.get("status") == "ok":
+                if len(self._pick_ai) > 30:
+                    self._pick_ai.clear()
+                self._pick_ai[key] = result
+            else:
+                if len(self._pick_ai_errors) > 30:
+                    self._pick_ai_errors.clear()
+                self._pick_ai_errors[key] = result
+
+    def get_ai_status(self, validate: bool = False) -> Dict[str, Any]:
+        """Estado de la IA de la estrategia (proveedor, modelo y si la key funciona)."""
+        try:
+            return self._game_plan.status(validate=validate)
+        except Exception:
+            log.exception("Error comprobando la API key de IA")
+            return {"configured": self._game_plan.is_configured(), "provider": None, "model": None, "valid": None}
+
+    def set_ai_api_key(self, api_key: str) -> bool:
+        """
+        Guarda una API key de IA en la configuración de usuario (APPDATA; persiste al recompilar).
+        Las de Anthropic empiezan por 'sk-ant-'; cualquier otra se trata como key de Gemini.
+        """
+        api_key = (api_key or "").strip()
+        if len(api_key) < 20 or any(c.isspace() for c in api_key):
+            return False
+        provider = "claude" if api_key.startswith("sk-ant-") else "gemini"
+        set_setting("anthropic_api_key" if provider == "claude" else "gemini_api_key", api_key)
+        set_setting("ai_provider", provider)
+        log.info("API key de %s guardada en config.json", provider)
+        return True
 
     def get_user_profile(self) -> Dict[str, Any]:
-        """Obtiene el perfil completo del invocador e historial de partidas estilo OP.GG."""
-        return self._profile_service.get_full_profile()
+        """
+        Perfil completo del invocador e historial estilo OP.GG. Cada carga correcta se guarda en disco;
+        con el cliente cerrado se devuelve la última guardada (from_cache=True y la hora en saved_at).
+        """
+        result = self._profile_service.get_full_profile()
+        if result.get("status") == "connected":
+            saved_at = self._profile_snapshot.save(result)
+            return {**result, "from_cache": False, "saved_at": saved_at}
+        snapshot = self._profile_snapshot.load()
+        if snapshot:
+            return {**snapshot["data"], "from_cache": True, "saved_at": snapshot["saved_at"],
+                    "offline_message": result.get("message", "")}
+        return result
 
     def get_postgame_autopsy(self, force: bool = False) -> Dict[str, Any]:
-        """Obtiene la autopsia táctica y medallas de rendimiento de la última partida."""
-        return self._postgame_service.analyze_last_game(force=force)
+        """Autopsia táctica de la última partida; con el cliente cerrado, la última guardada."""
+        result = self._postgame_service.analyze_last_game(force=force)
+        if result.get("status") == "ready":
+            self._postgame_snapshot.save(result)
+            return result
+        snapshot = self._postgame_snapshot.load()
+        if snapshot and result.get("status") == "disconnected":
+            return {**snapshot["data"], "from_cache": True, "saved_at": snapshot["saved_at"]}
+        return result
 
     # ------------------------------------------------------- vigilancia
 

@@ -6,6 +6,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+import config  # noqa: E402
 import ddragon  # noqa: E402
 
 FAKE_DDRAGON = {
@@ -25,11 +26,12 @@ FAKE_DDRAGON = {
         "1055": {"name": "Doran's Blade", "purchasable": True, "sr": True},
         "2003": {"name": "Health Potion", "purchasable": True, "sr": True},
         "3340": {"name": "Stealth Ward", "purchasable": True, "sr": True},
-        "3047": {"name": "Plated Steelcaps", "purchasable": True, "sr": True},
-        "3111": {"name": "Mercury's Treads", "purchasable": True, "sr": True},
-        "3157": {"name": "Zhonya's Hourglass", "purchasable": True, "sr": True},
-        "6653": {"name": "Liandry's Torment", "purchasable": True, "sr": True},
+        "3047": {"name": "Plated Steelcaps", "purchasable": True, "sr": True, "complete": True, "boots": True},
+        "3111": {"name": "Mercury's Treads", "purchasable": True, "sr": True, "complete": True, "boots": True},
+        "3157": {"name": "Zhonya's Hourglass", "purchasable": True, "sr": True, "complete": True},
+        "6653": {"name": "Liandry's Torment", "purchasable": True, "sr": True, "complete": True},
         "2055": {"name": "Control Ward", "purchasable": True, "sr": True},
+        "3075": {"name": "Thornmail", "purchasable": True, "sr": True, "complete": True},
         "9999": {"name": "Removed Item", "purchasable": False, "sr": True},
         "8888": {"name": "ARAM only", "purchasable": True, "sr": False},
     },
@@ -42,6 +44,8 @@ def fake_ddragon(tmp_path, monkeypatch):
     dd = ddragon.DataDragon(cache_dir=str(tmp_path / "ddragon"))
     dd._set_data(FAKE_DDRAGON)
     monkeypatch.setattr(ddragon, "_instance", dd)
-    # Las cachés en disco de la app van a una carpeta temporal
+    # Las cachés y la configuración de la app van a una carpeta temporal, y nunca se migra
+    # la config.json real del usuario (con sus API keys) a los tests
     monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setattr(config, "legacy_config_paths", lambda: [])
     return dd

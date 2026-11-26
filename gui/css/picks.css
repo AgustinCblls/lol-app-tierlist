@@ -1,0 +1,75 @@
+/* Asesor de picks (selección de campeones) */
+.pk-card { border-color: #0e7490; background: linear-gradient(145deg, #0c1f2b, #0f172a); }
+
+.pk-turn {
+    font-size: 11px;
+    font-weight: 700;
+    color: #94a3b8;
+    background: #1e293b;
+    border-radius: 999px;
+    padding: 2px 10px;
+    margin-left: 6px;
+}
+.pk-turn.soon { color: #fbbf24; background: rgba(251, 191, 36, 0.12); }
+.pk-turn.now { color: #f87171; background: rgba(248, 113, 113, 0.15); animation: pk-pulse 1s ease-in-out infinite; }
+.pk-turn.done { color: #4ade80; background: rgba(74, 222, 128, 0.12); }
+@keyframes pk-pulse { 50% { opacity: 0.55; } }
+
+.pk-draft {
+    font-size: 12px;
+    color: #94a3b8;
+    margin-bottom: 10px;
+}
+.pk-draft strong { color: #fca5a5; }
+
+.pk-ai {
+    font-size: 13px;
+    color: #e2e8f0;
+    background: rgba(99, 102, 241, 0.1);
+    border: 1px solid rgba(129, 140, 248, 0.35);
+    border-radius: 8px;
+    padding: 8px 12px;
+    margin-bottom: 12px;
+}
+.pk-ai.muted { color: #94a3b8; background: transparent; border-style: dashed; }
+.pk-ai.error { color: #f87171; border-color: rgba(248, 113, 113, 0.4); background: transparent; }
+.pk-ai.stale .pk-ai-meta { color: #fbbf24; }
+.pk-ai-working { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 12px; color: #a5b4fc; }
+.pk-ai-summary { font-weight: 700; }
+.pk-ai-meta { font-size: 11px; color: #a5b4fc; margin-top: 2px; }
+
+.pk-columns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+}
+
+.pk-row {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    padding: 7px 8px;
+    border: 1px solid #1f2b40;
+    border-radius: 8px;
+    margin-bottom: 6px;
+    cursor: pointer;
+    background: rgba(15, 23, 42, 0.6);
+}
+.pk-row:hover { border-color: #38bdf8; }
+.pk-row.ai-pick { border-color: #818cf8; box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.25); }
+.pk-row img { width: 34px; height: 34px; border-radius: 6px; flex-shrink: 0; }
+
+.pk-info { min-width: 0; }
+.pk-name { font-size: 13px; font-weight: 800; color: #fff; }
+.pk-wr { font-size: 11px; font-weight: 600; color: #4ade80; margin-left: 6px; }
+.pk-ai-rank { color: #a5b4fc; margin-right: 5px; font-size: 11px; }
+
+.pk-reasons { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.pk-reasons span {
+    font-size: 10px;
+    color: #cbd5e1;
+    background: #1e293b;
+    border-radius: 4px;
+    padding: 1px 6px;
+}
+.pk-ai-reason { font-size: 11px; color: #c7d2fe; margin-top: 4px; }

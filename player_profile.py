@@ -21,6 +21,8 @@ def empty_profile(name: str, position: str = "", puuid: str = "") -> Dict[str, A
         "kda_ratio": 0.0,
         "top_champions": [],
         "badges": [],
+        # False si no hay rango ni historial: el balance de equipos no lo cuenta como dato real
+        "has_data": False,
     }
 
 

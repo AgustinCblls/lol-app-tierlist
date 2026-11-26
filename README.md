@@ -12,7 +12,6 @@ Aplicación de escritorio estilo **Porofessor / Mobalytics** desarrollada con:
 ### Opción 1: Ejecutable Compilado (.exe)
 - Compila con doble clic en `build_exe.bat`. El ejecutable queda en `dist\LoLCompanion\LoLCompanion.exe`.
 - Puedes crearle un acceso directo en tu escritorio haciendo clic derecho en `LoLCompanion.exe` -> **"Enviar a" -> "Escritorio (crear acceso directo)"**.
-- El `config.json` que se copia junto al .exe solo lleva el atajo de teclado: la `riot_api_key` no se incluye.
 
 ### Opción 2: Desde el Código Fuente
 La primera vez, instalar las dependencias:
@@ -25,12 +24,19 @@ Después, hacer **doble clic en `run_app.bat`** o ejecutar:
 python app_gui.py
 ```
 
-### Configuración opcional (`config.json`, no se versiona)
+### Configuración opcional (`config.json`)
+
+Se guarda en `%APPDATA%\LoLCompanion\config.json`: se mantiene al recompilar el `.exe` y es la misma tanto si abres la app con `run_app.bat` como con el `.exe`. No se versiona ni se copia al `.exe`. Las keys se pegan desde la app (botones «🧠 IA» y «🔑 Riot API» en Scouting).
 | Clave | Uso |
 |---|---|
 | `hotkey` | Atajo global para mostrar/ocultar la app (se cambia desde la propia app). |
-| `riot_api_key` | Completa el scouting con la API oficial de Riot. También se puede definir con la variable de entorno `RIOT_API_KEY`. |
+| `riot_api_key` | Con ella, en la pantalla de carga los 10 jugadores salen de la Riot API (Spectator-v5) en una sola petición, en vez de buscarlos uno a uno en el cliente local. Se pega desde la app (botón «🔑 Riot API» en Scouting) o con la variable `RIOT_API_KEY`. Las keys de desarrollo caducan cada 24 h; una «Personal API Key» no. |
 | `riot_platform` | Fuerza la plataforma de la Riot API (`la2`, `euw1`, `na1`...). Si no se indica, se detecta sola con la región del cliente de LoL. |
+| `gemini_api_key` | Activa la estrategia de partida con Gemini (key de Google AI Studio). Se puede pegar desde la propia app (pestaña Scouting) o definir con `GEMINI_API_KEY` / `GOOGLE_API_KEY`. |
+| `anthropic_api_key` | Activa la estrategia de partida con Claude. También desde la app o con `ANTHROPIC_API_KEY`. |
+| `ai_provider` | `gemini` o `claude`. Si no se indica, se usa el que tenga key (Claude primero). La app lo ajusta al guardar una key. |
+| `gemini_model` | Opcional: modelo de Gemini (`gemini-3.5-flash-lite` por defecto: es el de más cuota gratuita). |
+| `claude_model` / `claude_effort` | Opcionales: modelo (`claude-opus-5-5` por defecto) y esfuerzo (`low` por defecto, para que responda rápido en la selección de campeones). |
 
 ### Logs
 La app guarda un log rotativo en `%APPDATA%\LoLCompanion\logs\lolcompanion.log`. Si algo falla en el .exe (que no tiene consola), ese archivo indica qué pasó. Las respuestas de Lolalytics y los datos de Data Dragon se cachean en `%APPDATA%\LoLCompanion\cache` y `...\ddragon`.
@@ -59,6 +65,7 @@ La app guarda un log rotativo en `%APPDATA%\LoLCompanion\logs\lolcompanion.log`.
    - **⚖️ Balance de Equipos & Probabilidad de Victoria:** barra de probabilidad dual, veredicto, análisis de composición de daño (AD/AP/Tanque) con alertas, y jugadores clave (MVP Aliado y Mayor Amenaza Rival).
    - Etiquetas positivas de rendimiento (`[!] EN RACHA`, `[+] KDA SOLIDO`, `[+] MAIN ...`). La app no pone etiquetas negativas a otros jugadores.
    - Muestra el enfrentamiento directo de tu carril con winrate, dificultad y consejos tácticos.
+   - **🧠 Estrategia de Partida con IA (Gemini o Claude):** con los campeones, roles, matchup y composición, la IA escribe un plan para tu partida: ruta de jungla o fase de línea, duelo con tu rival, condición de victoria y alertas. Se genera sola una vez, en la pantalla de carga, cuando el draft ya terminó (durante la selección de campeones solo si pulsas «Generar ahora», para no gastar cuota en drafts a medias). Si hay posiciones de rivales deducidas espera hasta ~90 s a que el juego confirme las reales; si luego cambian, avisa y regeneras con el botón. Así cada partida gasta como mucho dos consultas automáticas: el pick (en tu turno) y la estrategia. Cada estrategia es una llamada a la API del proveedor (puede tener coste) y se reutiliza mientras la composición no cambie.
 
 4. **🥊 Análisis de Matchups & Counters:**
    - Comparador 1v1 directo entre cualquier pareja de campeones con winrate relativo, dificultad y objetos counter.
@@ -75,7 +82,8 @@ La app guarda un log rotativo en `%APPDATA%\LoLCompanion\logs\lolcompanion.log`.
    - Presiona **`Ctrl + Shift + X`** (o la combinación que elijas: `Alt + X`, `F6`, `F9`, etc.) para traer la app al frente sobre League of Legends; vuelve a presionarla para minimizarla.
    - La app no queda "siempre encima": si cambias a otra ventana, se comporta como una ventana normal.
    - El atajo se registra en todo Windows: mientras la app está abierta, esa combinación deja de funcionar en otros programas (por eso no se recomienda `Ctrl + X`, que es "Cortar").
-   - *Nota:* Para que la app se dibuje por encima del juego, configura LoL en **"Ventana sin bordes" (Borderless)**.
+   - Funciona también con la partida en primer plano: el atajo se detecta con un hook de teclado (la misma técnica que usan Discord u OBS), porque el juego bloquea los atajos normales de Windows.
+   - *Nota:* Para que la app se dibuje por encima del juego, configura LoL en **"Ventana sin bordes" (Borderless)**. En pantalla completa exclusiva, Windows minimiza el juego al traer otra ventana.
 
 7. **⚡ Auto-Runas & Objetos en la Tienda del Juego:**
    - Al fijar campeón, aplica runas e inyecta los Item Sets de Lolalytics en la tienda de LoL (tecla `P`).
@@ -93,6 +101,7 @@ La app guarda un log rotativo en `%APPDATA%\LoLCompanion\logs\lolcompanion.log`.
 | `scout.py` | Scouting de selección de campeones y partida. |
 | `player_profile.py` / `team_balance.py` | Cálculos puros del perfil de jugador y del balance de equipos. |
 | `riot_api.py` | Cliente de la Riot API con límite de peticiones. |
+| `game_plan.py` | Estrategia de partida generada con la API de Gemini o de Claude. |
 | `ddragon.py` | Datos estáticos del juego (campeones, runas, hechizos, objetos). |
 | `profile_service.py` / `postgame_service.py` | Pestaña de perfil y autopsia post-partida. |
 | `hotkey_manager.py`, `config.py`, `cache.py`, `roles.py`, `app_logging.py` | Utilidades. |

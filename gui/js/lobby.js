@@ -14,13 +14,22 @@ function checkLoLStatus() {
             text.innerText = 'Cliente LoL cerrado';
         }
 
-        // Actualizar scouting solo si cambió de fase (ej. entró a selección o a partida)
+        // Actualizar scouting si cambió de fase (ej. entró a selección o a partida). En selección de
+        // campeones también cada 2 ciclos (~6 s): los picks rivales y tu lock-in llegan sobre la marcha
         const currentPhase = status.in_game ? 'in_game' : (status.in_champ_select ? 'champ_select' : 'idle');
+        const scoutTabActive = document.getElementById('scout-tab').classList.contains('active');
+        champSelectTicks = currentPhase === 'champ_select' ? champSelectTicks + 1 : 0;
         if (currentPhase !== lastScoutedPhase) {
             lastScoutedPhase = currentPhase;
-            if (document.getElementById('scout-tab').classList.contains('active')) {
-                refreshLobby();
-            }
+            if (scoutTabActive) refreshLobby();
+        } else if (currentPhase === 'in_game' && scoutTabActive && ++inGameTicks % 10 === 0) {
+            // En partida, cada ~30 s: recoge las posiciones reales de los rivales cuando el juego las publica
+            // (en la pantalla de carga pueden faltar); si cambian, la estrategia se regenera sola
+            refreshLobby();
+        } else if (currentPhase === 'champ_select' && scoutTabActive) {
+            // El asesor de picks se actualiza en cada ciclo (~3 s); el resto del scouting cada 2
+            loadPickAdvice(false);
+            if (champSelectTicks % 2 === 0) refreshLobby();
         }
     });
 }
@@ -49,11 +58,17 @@ function refreshLobby(force = false) {
             if (matchupBanner) matchupBanner.style.display = 'none';
             if (counterBanner) counterBanner.style.display = 'none';
             subtitle.innerText = 'Esperando partida (Selección de Campeones o Pantalla de Carga)...';
+            hideGamePlan();
+            hidePickAdvice();
             return;
         }
 
         emptyState.style.display = 'none';
         activeContent.style.display = 'block';
+
+        // Estrategia de Claude: el backend decide si ya hay datos suficientes y cachea por composición
+        loadGamePlan(false);
+        if (data.status === 'champ_select') loadPickAdvice(false); else hidePickAdvice();
 
         // Renderizar Balance de Equipos y Predicción de Victoria
         if (data.team_balance && balanceContainer) {
@@ -149,9 +164,18 @@ function refreshLobby(force = false) {
         }
 
         if (data.status === 'in_game') {
-            subtitle.innerText = `🟢 ${data.phase_name} • 10 Jugadores Revelados sin censura`;
+            subtitle.innerText = `🟢 ${data.phase_name} • 10 jugadores en partida`;
             alertBox.style.display = 'none';
             enemiesSection.style.display = 'block';
+        } else if (data.status === 'last_game') {
+            // La partida terminó (o el cliente está cerrado): se sigue mostrando la última vista
+            subtitle.innerText = `🕘 Última partida vista • guardada ${formatSavedAt(data.saved_at)}`;
+            enemiesSection.style.display = 'block';
+            alertBox.style.display = 'block';
+            alertBox.innerHTML = `<div class="last-game-note"><span><strong>🕘 Partida terminada.</strong> Te dejamos el último análisis de esa partida. Se reemplaza solo en cuanto entres a otra selección de campeones o partida.</span><button class="gp-btn gp-btn-ghost" id="clearLastGameBtn">✕ Descartar</button></div>`;
+            document.getElementById('clearLastGameBtn').addEventListener('click', () => {
+                window.pywebview.api.clear_last_game().then(() => { hideGamePlan(); refreshLobby(); });
+            });
         } else if (data.status === 'champ_select') {
             subtitle.innerText = `🟡 ${data.phase_name}`;
             enemiesSection.style.display = (data.enemies && data.enemies.length > 0) ? 'block' : 'none';
@@ -180,7 +204,7 @@ function refreshLobby(force = false) {
                 <div class="scout-card ${isMeClass}">
                     <div class="scout-header">
                         <span class="player-name">${escapeHtml(p.name)} ${p.is_me ? '(TU)' : ''}</span>
-                        <span class="player-role">${escapeHtml(p.assigned_position || 'FILL')}</span>
+                        <span class="player-role" ${p.position_inferred ? 'title="Posición deducida: el juego aún no la confirmó"' : ''}>${escapeHtml(p.assigned_position || 'FILL')}${p.position_inferred ? ' ?' : ''}</span>
                     </div>
 
                     <div style="font-size: 13px; color: #cbd5e1; margin-top: 2px;">
@@ -339,6 +363,7 @@ function renderTeamBalance(tb, container) {
                 <!-- Columna 3: Focos Tácticos Clave -->
                 <div class="tb-card">
                     <div class="tb-card-title">🎯 Jugadores Clave</div>
+                    ${!key.ally_mvp && !key.enemy_threat ? `<div class="tb-key-sub">Sin datos suficientes (bots o cuentas sin historial).</div>` : ''}
                     ${key.ally_mvp ? `
                         <div class="tb-key-item">
                             <div class="tb-key-title">
