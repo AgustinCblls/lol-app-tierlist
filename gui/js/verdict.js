@@ -38,9 +38,46 @@ function verdictAiBox(v) {
             ${row('📈', 'Fuerza en el tiempo:', ai.power_curve)}
             ${row('🔗', 'Sinergias:', ai.synergies)}
             ${row('⚠️', 'Peligro:', ai.danger)}
+            ${verdictRunesHtml(ai.runes, v.frozen)}
             <div class="pk-ai-meta">${escapeHtml(ai.provider || 'IA')} • ${escapeHtml(ai.model || '')} • ${ai.elapsed}s${v.ai ? '' : ' • análisis anterior'}</div>
             ${working}
         </div>`;
+}
+
+// Runas que propone la IA contra este equipo (validadas contra Data Dragon; los fragmentos son los de Lolalytics)
+function verdictRunesHtml(r, frozen) {
+    if (!r) return '';
+    const icon = p => `<img class="dv-rune" src="${escapeHtml(p.icon || '')}" alt="" title="${escapeHtml(p.name)}" onerror="this.style.display='none'">`;
+    const status = r.applied ? '✅ Aplicadas automáticamente (Auto-runas)' : '';
+    return `
+        <div class="dv-runes">
+            <div class="dv-runes-head">
+                <strong>🔮 Runas ${r.changed ? 'ajustadas a este rival' : '(la página habitual ya sirve)'}</strong>
+                ${frozen ? '' : '<button class="gp-btn gp-btn-ghost" id="applyAiRunesBtn" title="Aplica esta página en el cliente (solo durante la selección)">Aplicar runas</button>'}
+            </div>
+            <div class="dv-runes-row">
+                ${icon(r.keystone)}<span class="dv-rune-key">${escapeHtml(r.keystone.name)}</span>
+                ${r.primary.map(icon).join('')}
+                <span class="dv-rune-sep">${escapeHtml(r.secondary_style)}</span>
+                ${r.secondary.map(icon).join('')}
+                ${r.shards.map(icon).join('')}
+            </div>
+            ${r.reason ? `<div class="dv-runes-reason">${escapeHtml(r.reason)}</div>` : ''}
+            <div class="dv-runes-status" id="applyAiRunesStatus">${status}</div>
+        </div>`;
+}
+
+function applyAiRunes() {
+    const btn = document.getElementById('applyAiRunesBtn');
+    const status = document.getElementById('applyAiRunesStatus');
+    if (btn) btn.disabled = true;
+    window.pywebview.api.apply_ai_runes().then(res => {
+        if (btn) btn.disabled = false;
+        if (status) {
+            status.className = 'dv-runes-status ' + (res.ok ? 'ok' : 'error');
+            status.innerText = res.message;
+        }
+    });
 }
 
 function renderDraftVerdict(v) {
@@ -85,6 +122,8 @@ function renderDraftVerdict(v) {
         <div class="dv-foot">Datos medios de Lolalytics para estos campeones; no tiene en cuenta el nivel de cada jugador.</div>`;
     const btn = document.getElementById('verdictAiBtn');
     if (btn) btn.addEventListener('click', () => loadDraftVerdict(true));
+    const runesBtn = document.getElementById('applyAiRunesBtn');
+    if (runesBtn) runesBtn.addEventListener('click', applyAiRunes);
 }
 
 function loadDraftVerdict(forceAi = false) {

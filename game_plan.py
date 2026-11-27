@@ -62,7 +62,38 @@ PLAN_SCHEMA = {
             },
         },
     },
-    "required": ["headline", "plan", "items"],
+    "required": ["headline", "plan", "items", "summary", "timeline", "power"],
+    "additionalProperties": False,
+}
+
+# Vista nueva: resumen de 3 líneas, línea de tiempo por fases y curva de fuerza de los dos equipos.
+# Sale de la misma consulta que el plan clásico (la interfaz permite volver a la vista clásica).
+TIMELINE_PHASES = ["0-3", "3-14", "14-25", "25+"]
+_POWER = {"type": "object", "properties": {k: {"type": "integer"} for k in ("early", "mid", "late")},
+          "required": ["early", "mid", "late"], "additionalProperties": False}
+PLAN_SCHEMA["properties"]["summary"] = {
+    "type": "object",
+    "properties": {"do": {"type": "string"}, "avoid": {"type": "string"}, "goal": {"type": "string"}},
+    "required": ["do", "avoid", "goal"],
+    "additionalProperties": False,
+}
+PLAN_SCHEMA["properties"]["timeline"] = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "phase": {"type": "string", "enum": TIMELINE_PHASES},
+            "edge": {"type": "string", "enum": ["ally", "enemy", "even"]},
+            "text": {"type": "string"},
+        },
+        "required": ["phase", "edge", "text"],
+        "additionalProperties": False,
+    },
+}
+PLAN_SCHEMA["properties"]["power"] = {
+    "type": "object",
+    "properties": {"ally": _POWER, "enemy": _POWER},
+    "required": ["ally", "enemy"],
     "additionalProperties": False,
 }
 
@@ -113,7 +144,20 @@ rival concreta (anticuración contra Soraka, resistencia mágica contra un equip
 en español.
 
 Tipos ("kind") de cada punto: route (ruta de jungla), lane (fase de línea), rival (duelo con el rival directo o el \
-jungla rival), win_condition, teamfight, objectives (dragones, heraldo, barón, visión), alert."""
+jungla rival), win_condition, teamfight, objectives (dragones, heraldo, barón, visión), alert.
+
+Resumen para leer en 5 segundos ("summary"), una frase corta y concreta cada uno:
+- "do": lo más importante que tienes que hacer.
+- "avoid": lo que no tienes que hacer.
+- "goal": el objetivo de tu equipo para ganar.
+
+Línea de tiempo ("timeline"): exactamente 4 fases, en orden: "0-3" (niveles 1-3 y primer gank/invade), "3-14" \
+(fase de línea, primeros regresos y objetos, primeros dragones/heraldo), "14-25" (caída de placas, agrupar, objetivos \
+de mitad de partida) y "25+" (late game, barón y peleas decisivas). En cada una, "text" con 1 o 2 frases sobre qué hacer \
+TÚ en esa fase, y "edge" con quién es más fuerte en ese tramo: "ally" (tu equipo), "enemy" o "even".
+
+Curva de fuerza ("power"): de 1 a 5, cuánta fuerza tiene cada equipo ("ally" el tuyo, "enemy" el rival) en early, mid \
+y late según sus campeones (picos de poder, escalado). Que sea coherente con "edge" de la línea de tiempo."""
 
 
 def _rank_text(player: Dict[str, Any]) -> str:
@@ -165,7 +209,17 @@ DRAFT_SYSTEM_PROMPT = """Eres un coach de draft de League of Legends. Los 10 cam
 - "synergies": la sinergia o combo más importante de cada equipo (engage, follow-up, protección...).
 - "danger": la mayor amenaza del rival y cómo evitarla.
 - "lanes": una nota corta por línea (usa los nombres de línea dados) sobre cómo se juega ese matchup.
-- Usa los porcentajes que te doy; no inventes números. Las posiciones marcadas como deducidas no están confirmadas: no las des por seguras. No recomiendes dodgear: solo describe el draft."""
+- Usa los porcentajes que te doy; no inventes números. Las posiciones marcadas como deducidas no están \
+confirmadas: no las des por seguras. No recomiendes dodgear: solo describe el draft.
+
+Runas ("runes") para MI campeón contra este equipo rival:
+- Parte de la página base de Lolalytics que te doy. Cámbiala solo si la composición rival lo justifica (por ejemplo, \
+otra rama secundaria contra mucho control o mucho poke); si la base sirve, devuélvela igual.
+- "primary_style" y "secondary_style": nombres de árbol exactos del catálogo, distintos entre sí.
+- "keystone": una piedra angular (fila 0) del árbol principal. "primary": 3 runas del árbol principal, una de \
+cada fila 1, 2 y 3. "secondary": 2 runas del árbol secundario, de dos filas distintas entre la 1 y la 3.
+- Nombres EXACTOS del catálogo (en inglés). "reason": una frase en español con el porqué del cambio (o por qué \
+la base ya sirve), nombrando a los rivales."""
 
 DRAFT_SCHEMA = {
     "type": "object",
@@ -178,8 +232,16 @@ DRAFT_SCHEMA = {
         "lanes": {"type": "array", "items": {"type": "object", "properties": {
             "lane": {"type": "string"}, "note": {"type": "string"}},
             "required": ["lane", "note"], "additionalProperties": False}},
+        "runes": {"type": "object", "properties": {
+            "primary_style": {"type": "string"}, "keystone": {"type": "string"},
+            "primary": {"type": "array", "items": {"type": "string"}},
+            "secondary_style": {"type": "string"},
+            "secondary": {"type": "array", "items": {"type": "string"}},
+            "reason": {"type": "string"}},
+            "required": ["primary_style", "keystone", "primary", "secondary_style", "secondary", "reason"],
+            "additionalProperties": False},
     },
-    "required": ["headline", "win_condition", "power_curve", "synergies", "danger", "lanes"],
+    "required": ["headline", "win_condition", "power_curve", "synergies", "danger", "lanes", "runes"],
     "additionalProperties": False,
 }
 
@@ -505,7 +567,44 @@ class GamePlanService:
             raise ValueError("plan vacío")
         return {"status": "ok", "headline": data.get("headline", ""), "plan": plan, "model": model,
                 "items": self.resolve_items(data.get("items")),
+                "summary": self.clean_summary(data.get("summary")),
+                "timeline": self.clean_timeline(data.get("timeline")),
+                "power": self.clean_power(data.get("power")),
                 "provider": PROVIDER_NAMES[provider], "phase": ctx["phase"], "generated_at": time.time()}
+
+    # Las partes de la vista nueva son opcionales: si faltan o vienen mal, la interfaz usa la vista clásica
+
+    @staticmethod
+    def clean_summary(raw: Any) -> Optional[Dict[str, str]]:
+        if not isinstance(raw, dict):
+            return None
+        out = {k: str(raw.get(k) or "").strip() for k in ("do", "avoid", "goal")}
+        return out if any(out.values()) else None
+
+    @staticmethod
+    def clean_timeline(raw: Any) -> Optional[List[Dict[str, str]]]:
+        by_phase = {}
+        for entry in raw if isinstance(raw, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            phase, text = entry.get("phase"), str(entry.get("text") or "").strip()
+            if phase in TIMELINE_PHASES and text and phase not in by_phase:
+                edge = entry.get("edge") if entry.get("edge") in ("ally", "enemy", "even") else "even"
+                by_phase[phase] = {"phase": phase, "edge": edge, "text": text}
+        return [by_phase[p] for p in TIMELINE_PHASES if p in by_phase] or None
+
+    @staticmethod
+    def clean_power(raw: Any) -> Optional[Dict[str, Dict[str, int]]]:
+        if not isinstance(raw, dict):
+            return None
+        out = {}
+        for team in ("ally", "enemy"):
+            values = raw.get(team) if isinstance(raw.get(team), dict) else {}
+            try:
+                out[team] = {k: max(1, min(5, int(values[k]))) for k in ("early", "mid", "late")}
+            except (KeyError, TypeError, ValueError):
+                return None
+        return out
 
     def _call_claude(self, system: str, prompt: str, schema: Dict[str, Any], label: str):
         model = self.model_for("claude")
@@ -655,12 +754,16 @@ class GamePlanService:
 
     # ------------------------------------------------------------- draft
 
-    def analyze_draft(self, verdict: Dict[str, Any]) -> Dict[str, Any]:
-        """Explica el veredicto local del draft (draft_verdict.analyze_draft): una consulta por draft cerrado."""
+    def analyze_draft(self, verdict: Dict[str, Any], base_runes: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """
+        Explica el veredicto local del draft (draft_verdict.analyze_draft) y propone runas contra este rival:
+        una consulta por draft cerrado. Es el último momento en que se pueden cambiar las runas.
+        base_runes: página base de Lolalytics (base_rune_page).
+        """
         provider = self.provider()
         if not provider:
             return {"status": "not_configured", "message": "Configura la IA con el botón «🧠 IA»."}
-        prompt = self.format_draft_prompt(verdict)
+        prompt = self.format_draft_prompt(verdict, base_runes)
         started = time.time()
         try:
             if provider == "gemini":
@@ -685,11 +788,84 @@ class GamePlanService:
         log.info("Veredicto del draft de la IA en %ss con %s", elapsed, model)
         return {"status": "ok", **{k: str(data.get(k) or "") for k in
                                    ("headline", "win_condition", "power_curve", "synergies", "danger")},
-                "lanes": lanes, "model": model, "provider": PROVIDER_NAMES[provider],
+                "lanes": lanes, "runes": self.resolve_runes(data.get("runes"), base_runes),
+                "model": model, "provider": PROVIDER_NAMES[provider],
                 "draft_key": verdict.get("draft_key"), "elapsed": elapsed, "generated_at": time.time()}
 
     @staticmethod
-    def format_draft_prompt(verdict: Dict[str, Any]) -> str:
+    def base_rune_page(runes: Optional[Dict[str, Any]], champion: str = "", role: str = "") -> Optional[Dict[str, Any]]:
+        """Página de runas de Lolalytics (build["most_popular"]["runes"]) en nombres de Data Dragon."""
+        payload = (runes or {}).get("lcu_payload") or {}
+        perks = [int(x) for x in payload.get("selectedPerkIds") or [] if str(x).isdigit()]
+        dd = get_ddragon()
+        named = [dd.rune(p) for p in perks]
+        primary = [r for r in named if r and r["style"] == payload.get("primaryStyleId")]
+        secondary = [r for r in named if r and r["style"] == payload.get("subStyleId")]
+        if len(primary) != 4 or len(secondary) != 2:
+            return None
+        return {"champion": champion, "role": role,
+                "primary_style": dd.style_name(payload["primaryStyleId"]), "keystone": primary[0]["name"],
+                "primary": [r["name"] for r in primary[1:]], "secondary_style": dd.style_name(payload["subStyleId"]),
+                "secondary": [r["name"] for r in secondary], "shard_ids": perks[6:9]}
+
+    @staticmethod
+    def resolve_runes(raw: Any, base: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """
+        Valida la página que propone la IA contra Data Dragon (árboles, filas, piedra angular) y la convierte
+        en una página inyectable. Los fragmentos se toman de la base de Lolalytics. Si algo no cuadra, None.
+        """
+        if not isinstance(raw, dict) or not base or len(base.get("shard_ids") or []) != 3:
+            return None
+        dd = get_ddragon()
+        primary_style = dd.style_id_by_name(raw.get("primary_style"))
+        secondary_style = dd.style_id_by_name(raw.get("secondary_style"))
+        if not primary_style or not secondary_style or primary_style == secondary_style:
+            return None
+
+        def runes_of(names, style):
+            out = []
+            for name in names if isinstance(names, list) else []:
+                rid = dd.rune_id_by_name(name)
+                rune = dd.rune(rid) if rid else None
+                if not rune or rune["style"] != style:
+                    return None
+                out.append((rid, rune))
+            return out
+
+        keystone = runes_of([raw.get("keystone")], primary_style)
+        primary = runes_of(raw.get("primary"), primary_style)
+        secondary = runes_of(raw.get("secondary"), secondary_style)
+        if not keystone or keystone[0][1].get("slot") != 0 or not primary or not secondary:
+            return None
+        primary.sort(key=lambda r: r[1].get("slot", 9))
+        if [r[1].get("slot") for r in primary] != [1, 2, 3]:
+            return None
+        secondary.sort(key=lambda r: r[1].get("slot", 9))
+        slots = [r[1].get("slot") for r in secondary]
+        if len(secondary) != 2 or len(set(slots)) != 2 or not all(slot in (1, 2, 3) for slot in slots):
+            return None
+
+        def entry(rid, rune):
+            return {"id": rid, "name": rune["name"], "icon": dd.perk_icon_url(rid)}
+        perks = [keystone[0][0]] + [rid for rid, _ in primary] + [rid for rid, _ in secondary] + list(base["shard_ids"])
+        changed = ([keystone[0][1]["name"]] + [r["name"] for _, r in primary] + [r["name"] for _, r in secondary]
+                   != [base["keystone"]] + list(base["primary"]) + list(base["secondary"]))
+        name = f"IA: {base.get('champion') or 'vs rival'}"[:25]
+        return {
+            "primary_style": dd.style_name(primary_style), "secondary_style": dd.style_name(secondary_style),
+            "keystone": entry(*keystone[0]),
+            "primary": [entry(rid, r) for rid, r in primary],
+            "secondary": [entry(rid, r) for rid, r in secondary],
+            "shards": [{"id": sid, "name": dd.shard_name(sid) or str(sid), "icon": dd.perk_icon_url(sid)}
+                       for sid in base["shard_ids"]],
+            "reason": str(raw.get("reason") or ""),
+            "changed": changed,
+            "lcu_payload": {"name": name, "primaryStyleId": primary_style, "subStyleId": secondary_style,
+                            "selectedPerkIds": perks},
+        }
+
+    @staticmethod
+    def format_draft_prompt(verdict: Dict[str, Any], base_runes: Optional[Dict[str, Any]] = None) -> str:
         def lane(l: Dict[str, Any]) -> str:
             wr = f"{l['winrate']}% para mi equipo en {l['games']} partidas" if l.get("winrate") is not None else "sin datos suficientes"
             note = " (posición rival deducida)" if l.get("enemy_inferred") else ""
@@ -705,4 +881,18 @@ class GamePlanService:
             f"Composición de mi equipo: {(verdict.get('allies_comp') or {}).get('summary', '-')}.",
             f"Composición rival: {(verdict.get('enemies_comp') or {}).get('summary', '-')}.",
             *[f"- {a['text']}" for a in verdict.get("alerts") or []],
+            *GamePlanService._runes_prompt(base_runes),
         ])
+
+    @staticmethod
+    def _runes_prompt(base: Optional[Dict[str, Any]]) -> List[str]:
+        if not base:
+            return ["", "No hay página base de runas: devuelve igualmente una página válida para mi campeón."]
+        catalog = get_ddragon().rune_catalog()
+        lines = ["", f"Mi campeón: {base.get('champion')} ({base.get('role') or 'rol desconocido'}).",
+                 f"Página base de Lolalytics: {base['primary_style']} — {base['keystone']}, {', '.join(base['primary'])}; "
+                 f"secundaria {base['secondary_style']} — {', '.join(base['secondary'])}.",
+                 "", "Catálogo de runas (árbol: fila 0 = piedras angulares | fila 1 | fila 2 | fila 3):"]
+        for style, rows in catalog.items():
+            lines.append(f"- {style}: " + " | ".join(", ".join(row) for row in rows))
+        return lines

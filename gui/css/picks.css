@@ -73,3 +73,11 @@
     padding: 1px 6px;
 }
 .pk-ai-reason { font-size: 11px; color: #c7d2fe; margin-top: 4px; }
+
+/* Sugerencias de baneo */
+.pk-bans { border: 1px solid rgba(248, 113, 113, 0.35); background: rgba(127, 29, 29, 0.12); border-radius: 8px; padding: 8px 10px; margin-bottom: 12px; }
+.pk-bans.now { border-color: #f87171; box-shadow: 0 0 0 1px rgba(248, 113, 113, 0.35); }
+.pk-ban-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.pk-ban { display: flex; gap: 8px; align-items: flex-start; }
+.pk-ban img { width: 34px; height: 34px; border-radius: 6px; filter: grayscale(0.35); }
+@media (max-width: 760px) { .pk-ban-list { grid-template-columns: 1fr; } }

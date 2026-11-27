@@ -94,7 +94,7 @@ def make_api(sess, ai_result):
     api._scout = SimpleNamespace(_lane_pickrate=lambda c, l: PICKRATE.get((c, l), 0.0))
     calls = []
     api._game_plan = SimpleNamespace(is_configured=lambda: True,
-                                     analyze_draft=lambda v: calls.append(v["draft_key"]) or dict(ai_result))
+                                     analyze_draft=lambda v, base=None: calls.append(v["draft_key"]) or dict(ai_result))
     return api, calls
 
 
@@ -157,3 +157,64 @@ def test_draft_stays_in_scouting_during_and_after_the_game(monkeypatch, tmp_path
     assert api.get_lobby_scout()["status"] == "last_game"
     assert api.get_draft_verdict()["frozen"] is True and api.get_pick_advice()["frozen"] is True
     assert len(calls) == 1   # nada de esto vuelve a consultar a la IA
+
+
+def test_draft_found_when_loading_screen_misses_a_player(monkeypatch, tmp_path):
+    """En la carga a veces aparecen 5 aliados y 4 rivales: el draft (y la estrategia) siguen siendo de esta partida."""
+    from snapshots import SnapshotStore
+    monkeypatch.setattr(app_gui, "get_ddragon", lambda: SimpleNamespace(champion_name=NAMES.get))
+    sess = [session()]
+    api, calls = make_api(sess, {"status": "ok", "headline": "h", "win_condition": "w", "generated_at": 1})
+    api._game_snapshot = SnapshotStore("g", directory=str(tmp_path))
+    api._showing_last_game, api._last_scout, api._draft_memory = False, None, {}
+    api.get_draft_verdict()
+    wait(api)
+    api.get_draft_verdict()
+
+    sess[0] = None
+    allies = [{"champion_id": c} for c in [54, 62, 99, 222, 238]]
+    scout = [{"status": "in_game", "allies": allies, "enemies": [{"champion_id": c} for c in [1, 2, 3, 4]]}]
+    api._scout = SimpleNamespace(scout_active_match=lambda force=False: scout[0])
+    api.get_lobby_scout()
+    assert api.get_draft_verdict()["ai"]["headline"] == "h"
+    api._game_snapshot.update(game_plan={"status": "ok", "plan": "p"})
+
+    # Aparece el quinto rival: la misma partida conserva draft y estrategia
+    scout[0] = {**scout[0], "enemies": [{"champion_id": c} for c in [1, 2, 3, 4, 5]]}
+    api.get_lobby_scout()
+    data = api._game_snapshot.load()["data"]
+    assert data["draft"]["verdict"]["ai"]["headline"] == "h" and data["game_plan"]["plan"] == "p"
+    # Otra partida distinta no se confunde con esta
+    assert not api._same_game("1,2,3,4,5,54,62,99,222,238", "10,11,12,13,14,54,62,99,222,238")
+
+
+def test_end_of_game_keeps_last_texts(monkeypatch, tmp_path):
+    """Al terminar, nada de lo generado en la partida se pierde: lista parcial, IA tardía o campeones distintos."""
+    from snapshots import SnapshotStore
+    monkeypatch.setattr(app_gui, "get_ddragon", lambda: SimpleNamespace(champion_name=NAMES.get))
+    sess = [session()]
+    api, calls = make_api(sess, {"status": "ok", "headline": "h", "win_condition": "w", "generated_at": 1})
+    api._game_snapshot = SnapshotStore("g", directory=str(tmp_path))
+    api._showing_last_game, api._last_scout, api._draft_memory = False, None, {}
+    api._remember_draft("picks", {"status": "ok", "role_name": "Mid", "ai": {"summary": "Lux"}}, 42)
+    api.get_draft_verdict()          # la IA del veredicto sigue pendiente al cerrar la selección...
+    sess[0] = None
+    wait(api)                        # ...y responde ya en la pantalla de carga
+
+    # El juego da una lista con campeones que no cuadran del todo con el draft: el draft reciente vale igual
+    allies = [{"champion_id": c} for c in [54, 62, 99, 222, 238]]
+    scout = [{"status": "in_game", "allies": allies, "enemies": [{"champion_id": c} for c in [1, 2, 3, 7, 8]]}]
+    api._scout = SimpleNamespace(scout_active_match=lambda force=False: scout[0])
+    api.get_lobby_scout()
+    assert api.get_draft_verdict()["ai"]["headline"] == "h"
+    api._game_snapshot.update(game_plan={"status": "ok", "plan": "p"})
+
+    # Al terminar llega solo tu equipo: no pisa la partida guardada
+    scout[0] = {"status": "in_game", "allies": allies, "enemies": []}
+    api.get_lobby_scout()
+    scout[0] = {"status": "idle"}
+    api._draft_memory = {}
+    shown = api.get_lobby_scout()
+    assert shown["status"] == "last_game" and len(shown["enemies"]) == 5
+    assert api.get_game_plan()["plan"] == "p"
+    assert api.get_draft_verdict()["ai"]["headline"] == "h" and api.get_pick_advice()["ai"]["summary"] == "Lux"

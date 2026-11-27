@@ -39,3 +39,14 @@
 .dv-alert.bad { color: #fca5a5; }
 .dv-foot { font-size: 10px; color: #64748b; margin-top: 8px; }
 .dv-frozen { font-size: 11px; color: #94a3b8; }
+
+/* Runas de la IA */
+.dv-runes { margin-top: 8px; padding-top: 8px; border-top: 1px dashed rgba(129, 140, 248, 0.35); }
+.dv-runes-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; }
+.dv-runes-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.dv-rune { width: 24px; height: 24px; border-radius: 50%; background: #0f172a; }
+.dv-rune-key { font-size: 12px; font-weight: 700; margin-right: 6px; }
+.dv-rune-sep { font-size: 11px; color: #94a3b8; margin: 0 4px 0 8px; }
+.dv-runes-reason { font-size: 12px; color: #cbd5e1; margin-top: 4px; }
+.dv-runes-status { font-size: 11px; color: #86efac; margin-top: 3px; }
+.dv-runes-status.error { color: #f87171; }

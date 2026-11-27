@@ -293,3 +293,35 @@ def test_error_is_remembered_until_user_retries(gemini_service):
     retried = gemini_service.get_plan(scout(), force=True)
     assert retried["status"] == "ok" and retried["generated_at"]
     assert gemini_service.get_plan(scout())["status"] == "ok"
+
+
+def test_new_view_parts_are_cleaned_and_optional():
+    from game_plan import GamePlanService as S
+    assert S.clean_summary({"do": "a", "avoid": "", "goal": "c"}) == {"do": "a", "avoid": "", "goal": "c"}
+    assert S.clean_summary("x") is None and S.clean_summary({"do": ""}) is None
+    timeline = S.clean_timeline([{"phase": "14-25", "edge": "enemy", "text": "agrupa"},
+                                 {"phase": "0-3", "edge": "??", "text": "nivel 2"},
+                                 {"phase": "99", "edge": "ally", "text": "x"},
+                                 {"phase": "0-3", "edge": "ally", "text": "repetida"}])
+    assert timeline == [{"phase": "0-3", "edge": "even", "text": "nivel 2"},
+                        {"phase": "14-25", "edge": "enemy", "text": "agrupa"}]
+    assert S.clean_timeline(None) is None
+    assert S.clean_power({"ally": {"early": 9, "mid": 3, "late": 0}, "enemy": {"early": 2, "mid": 3, "late": 5}}) == \
+        {"ally": {"early": 5, "mid": 3, "late": 1}, "enemy": {"early": 2, "mid": 3, "late": 5}}
+    assert S.clean_power({"ally": {"early": 1}}) is None
+
+
+def test_plan_includes_new_view_when_ai_returns_it(service):
+    data = json.loads(service.fake.response.content[-1].text)
+    data.update(summary={"do": "pokea", "avoid": "río sin visión", "goal": "proteger a Kai'Sa"},
+                timeline=[{"phase": p, "edge": "ally", "text": "t"} for p in ("0-3", "3-14", "14-25", "25+")],
+                power={"ally": {"early": 2, "mid": 3, "late": 5}, "enemy": {"early": 4, "mid": 3, "late": 2}})
+    service.fake.response.content[-1].text = json.dumps(data)
+    result = service.get_plan(scout())
+    assert result["summary"]["goal"] == "proteger a Kai'Sa" and len(result["timeline"]) == 4
+    assert result["power"]["ally"]["late"] == 5
+
+
+def test_schema_has_no_numeric_constraints():
+    # Claude no admite minimum/maximum en los esquemas: el rango 1-5 se ajusta al limpiar la respuesta
+    assert "minimum" not in json.dumps(game_plan.PLAN_SCHEMA)

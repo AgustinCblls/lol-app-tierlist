@@ -65,6 +65,25 @@ function pickRows(list, aiList, role) {
     }).join('');
 }
 
+// Sugerencias de baneo (solo mientras tienes un baneo pendiente)
+function pickBansHtml(a) {
+    const bans = a.ban_suggestions || [];
+    if (!bans.length || a.frozen) return '';
+    const rows = bans.map(b => `
+        <div class="pk-ban">
+            <img src="https://cdn5.lolalytics.com/champx46/${escapeHtml(b.slug)}.webp" onerror="this.style.display='none'">
+            <div>
+                <div class="pk-name">${escapeHtml(b.champion)}${b.tier ? ` <span class="pk-wr">${escapeHtml(b.tier)}</span>` : ''}</div>
+                <div class="pk-reasons">${(b.reasons || []).map(r => `<span>${escapeHtml(r)}</span>`).join('') || '<span>fuerte en el meta</span>'}</div>
+            </div>
+        </div>`).join('');
+    return `
+        <div class="pk-bans ${a.my_ban_turn ? 'now' : ''}">
+            <div class="gp-build-label">🚫 Qué banear${a.my_ban_turn ? ' · ¡es tu baneo!' : ''}</div>
+            <div class="pk-ban-list">${rows}</div>
+        </div>`;
+}
+
 function renderPickAdvice(a) {
     const card = pickCard();
     if (!card) return;
@@ -89,6 +108,7 @@ function renderPickAdvice(a) {
                 : `<button class="gp-btn" id="pickAiBtn" ${a.ai_pending || !a.ai_configured ? 'disabled' : ''}>${a.ai_pending ? '⏳ Analizando…' : '✨ Analizar con IA'}</button>`}
         </div>
         <div class="pk-draft">${draft}</div>
+        ${pickBansHtml(a)}
         ${pickAiBox(a)}
         <div class="pk-columns">
             <div><div class="gp-build-label">🔥 Mejores picks (meta + matchup)</div>${pickRows(a.meta, ai.meta, a.my_role)}</div>

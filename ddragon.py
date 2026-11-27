@@ -111,7 +111,8 @@ class DataDragon:
                 latest = requests.get(f"{DDRAGON_URL}/api/versions.json", timeout=5).json()[0]
                 # Las cachés antiguas no traen objetos (o no los clasifican): se vuelve a descargar el parche
                 items_ok = self._data["items"] and "complete" in next(iter(self._data["items"].values()))
-                if latest == self._data["version"] and items_ok:
+                runes_ok = self._data["runes"] and "slot" in next(iter(self._data["runes"].values()))
+                if latest == self._data["version"] and items_ok and runes_ok:
                     return True
                 cdn = f"{DDRAGON_URL}/cdn/{latest}/data/en_US"
                 champions = requests.get(f"{cdn}/champion.json", timeout=10).json()["data"]
@@ -131,9 +132,11 @@ class DataDragon:
                 }
                 for style in styles:
                     data["styles"][style["id"]] = {"name": style["name"], "icon": style["icon"]}
-                    for slot in style.get("slots", []):
+                    for slot_index, slot in enumerate(style.get("slots", [])):
                         for rune in slot.get("runes", []):
-                            data["runes"][rune["id"]] = {"style": style["id"], "name": rune["name"], "icon": rune["icon"]}
+                            # slot 0 = piedra angular; 1-3 = filas (la secundaria usa dos filas distintas de 1-3)
+                            data["runes"][rune["id"]] = {"style": style["id"], "name": rune["name"], "icon": rune["icon"],
+                                                         "slot": slot_index}
             except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as e:
                 log.warning(f"No se pudieron actualizar los datos de Data Dragon: {e}")
                 return False
@@ -228,6 +231,30 @@ class DataDragon:
     def rune_style(self, rune_id: Any) -> Optional[int]:
         rune = self._data["runes"].get(_to_int(rune_id))
         return rune["style"] if rune else None
+
+    def rune(self, rune_id: Any) -> Optional[Dict[str, Any]]:
+        """Datos de una runa (estilo, nombre, icono y fila "slot")."""
+        return self._data["runes"].get(_to_int(rune_id))
+
+    def rune_id_by_name(self, name: Any) -> Optional[int]:
+        wanted = _normalize(name)
+        return next((rid for rid, r in self._data["runes"].items() if wanted and _normalize(r["name"]) == wanted), None)
+
+    def style_id_by_name(self, name: Any) -> Optional[int]:
+        wanted = _normalize(name)
+        return next((sid for sid, st in self._data["styles"].items() if wanted and _normalize(st["name"]) == wanted), None)
+
+    def rune_catalog(self) -> Dict[str, List[List[str]]]:
+        """Árbol -> filas de runas (fila 0 = piedras angulares), para el prompt de la IA."""
+        catalog: Dict[str, List[List[str]]] = {}
+        for rune in self._data["runes"].values():
+            if "slot" not in rune:
+                continue
+            rows = catalog.setdefault(self.style_name(rune["style"]) or str(rune["style"]), [])
+            while len(rows) <= rune["slot"]:
+                rows.append([])
+            rows[rune["slot"]].append(rune["name"])
+        return catalog
 
     def style_name(self, style_id: Any) -> Optional[str]:
         style = self._data["styles"].get(_to_int(style_id))

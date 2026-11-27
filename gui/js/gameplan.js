@@ -58,22 +58,107 @@ function gamePlanBody() {
         return `<div class="gp-status error">⚠️ ${escapeHtml(data.message)}</div>${loadingNote}`;
     }
 
-    const items = (data.plan || []).map(item => `
+    const rolesNote = data.roles_changed
+        ? '<div class="gp-status error">⚠️ El juego confirmó posiciones distintas a las que se usaron. Pulsa «Regenerar» si quieres la estrategia corregida.</div>'
+        : '';
+    const body = gamePlanUsesNewView(data) ? gamePlanNewView(data) : `<div class="gp-list">${gamePlanClassicItems(data.plan)}</div>`;
+    return `
+        ${loadingNote}
+        ${rolesNote}
+        ${data.headline ? `<div class="gp-headline">${escapeHtml(data.headline)}</div>` : ''}
+        ${body}
+        ${gamePlanBuildHtml(data.items)}
+    `;
+}
+
+// ------------------------------------------------------------------ vistas
+// Clásica: los 5-6 puntos del plan. Nueva: resumen + línea de tiempo + curva de fuerza (misma respuesta de la IA).
+const GAME_PLAN_VIEW_KEY = 'gamePlanView';
+
+function gamePlanView() {
+    try { return localStorage.getItem(GAME_PLAN_VIEW_KEY) === 'classic' ? 'classic' : 'new'; } catch (e) { return 'new'; }
+}
+
+function setGamePlanView(view) {
+    try { localStorage.setItem(GAME_PLAN_VIEW_KEY, view); } catch (e) { /* sin almacenamiento: solo esta sesión */ }
+    gamePlanState.view = view;
+    renderGamePlanCard();
+}
+
+// Las estrategias generadas antes de la vista nueva no traen línea de tiempo: se ven en la clásica
+function gamePlanHasNewView(data) {
+    return !!(data && (data.timeline || data.summary));
+}
+
+function gamePlanUsesNewView(data) {
+    return gamePlanHasNewView(data) && (gamePlanState.view || gamePlanView()) === 'new';
+}
+
+function gamePlanClassicItems(plan) {
+    return (plan || []).map(item => `
         <div class="gp-item kind-${escapeHtml(item.kind)}">
             <span class="gp-item-icon">${GAME_PLAN_ICONS[item.kind] || '•'}</span>
             <div><strong>${escapeHtml(item.title)}</strong><span>${escapeHtml(item.text)}</span></div>
         </div>
     `).join('');
-    const rolesNote = data.roles_changed
-        ? '<div class="gp-status error">⚠️ El juego confirmó posiciones distintas a las que se usaron. Pulsa «Regenerar» si quieres la estrategia corregida.</div>'
-        : '';
+}
+
+const GP_PHASE_NAMES = { '0-3': '0–3 min', '3-14': '3–14 min', '14-25': '14–25 min', '25+': '25+ min' };
+const GP_EDGE = { ally: ['🟢', 'Tu equipo es más fuerte'], enemy: ['🔴', 'El rival es más fuerte'], even: ['🟡', 'Parejo'] };
+
+function gamePlanNewView(data) {
+    const s = data.summary;
+    const summary = s ? `
+        <div class="gp-summary">
+            <div class="gp-sum do"><span>✅ Haz</span>${escapeHtml(s.do)}</div>
+            <div class="gp-sum avoid"><span>❌ Evita</span>${escapeHtml(s.avoid)}</div>
+            <div class="gp-sum goal"><span>🎯 Objetivo</span>${escapeHtml(s.goal)}</div>
+        </div>` : '';
+    const timeline = (data.timeline || []).map(t => {
+        const [dot, label] = GP_EDGE[t.edge] || GP_EDGE.even;
+        return `
+            <div class="gp-phase edge-${escapeHtml(t.edge)}">
+                <div class="gp-phase-time">${escapeHtml(GP_PHASE_NAMES[t.phase] || t.phase)}<span title="${label}">${dot}</span></div>
+                <div class="gp-phase-text">${escapeHtml(t.text)}</div>
+            </div>`;
+    }).join('');
+    const alerts = (data.plan || []).filter(p => p.kind === 'alert')
+        .map(p => `<div class="gp-alert">⚠️ ${escapeHtml(p.text)}</div>`).join('');
+    const details = (data.plan || []).length ? `
+        <details class="gp-details"><summary>Ver el plan completo por categorías</summary>
+            <div class="gp-list">${gamePlanClassicItems(data.plan)}</div>
+        </details>` : '';
     return `
-        ${loadingNote}
-        ${rolesNote}
-        ${data.headline ? `<div class="gp-headline">${escapeHtml(data.headline)}</div>` : ''}
-        <div class="gp-list">${items}</div>
-        ${gamePlanBuildHtml(data.items)}
-    `;
+        ${summary}
+        <div class="gp-new-grid">
+            ${gamePlanPowerChart(data.power)}
+            <div class="gp-timeline">${timeline || '<div class="gp-status">Sin línea de tiempo.</div>'}</div>
+        </div>
+        ${alerts}
+        ${details}`;
+}
+
+// Curva de fuerza (1-5) de los dos equipos en early / mid / late, en SVG
+function gamePlanPowerChart(power) {
+    if (!power || !power.ally || !power.enemy) return '';
+    const W = 240, H = 130, L = 26, R = 12, T = 12, B = 26;
+    const xs = [L, (L + W - R) / 2, W - R];
+    const y = v => T + (5 - v) * (H - T - B) / 4;
+    const pts = team => ['early', 'mid', 'late'].map((k, i) => `${xs[i]},${y(team[k])}`).join(' ');
+    const dots = (team, cls) => ['early', 'mid', 'late'].map((k, i) => `<circle class="${cls}" cx="${xs[i]}" cy="${y(team[k])}" r="3.5"/>`).join('');
+    const grid = [1, 2, 3, 4, 5].map(v => `<line class="gp-grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/>`).join('');
+    const labels = ['Early', 'Mid', 'Late'].map((t, i) => `<text class="gp-axis" x="${xs[i]}" y="${H - 8}" text-anchor="middle">${t}</text>`).join('');
+    return `
+        <div class="gp-power">
+            <div class="gp-build-label">📈 Fuerza en el tiempo</div>
+            <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Curva de fuerza de los dos equipos">
+                ${grid}${labels}
+                <polyline class="gp-line-enemy" points="${pts(power.enemy)}"/>
+                <polyline class="gp-line-ally" points="${pts(power.ally)}"/>
+                ${dots(power.enemy, 'gp-dot-enemy')}${dots(power.ally, 'gp-dot-ally')}
+            </svg>
+            <div class="gp-legend"><span class="ally">● Tu equipo</span><span class="enemy">● Rival</span></div>
+        </div>`;
 }
 
 // Build recomendada por la IA según los rivales (objetos ya validados contra Data Dragon)
@@ -138,6 +223,10 @@ function renderGamePlanCard() {
         <div class="gp-header">
             <div class="gp-title">🧠 Estrategia de Partida <span class="gp-meta">${gamePlanMeta()}</span></div>
             <div class="gp-actions">
+                ${hasPlan && gamePlanHasNewView(gamePlanState.lastData) ? `<div class="gp-view-switch" role="group" aria-label="Vista de la estrategia">
+                    <button class="${gamePlanUsesNewView(gamePlanState.lastData) ? 'active' : ''}" data-view="new" title="Resumen, fases y curva de fuerza">Nueva</button>
+                    <button class="${gamePlanUsesNewView(gamePlanState.lastData) ? '' : 'active'}" data-view="classic" title="Los puntos por categorías, como antes">Clásica</button>
+                </div>` : ''}
                 ${hasPlan ? `<button class="gp-btn gp-btn-ghost" id="gamePlanCollapseBtn" title="Plegar o desplegar">${gamePlanState.collapsed ? '▸ Ver' : '▾ Ocultar'}</button>` : ''}
                 <button class="gp-btn" id="gamePlanBtn" ${btn.disabled ? 'disabled' : ''}>${btn.label}</button>
             </div>
@@ -147,6 +236,7 @@ function renderGamePlanCard() {
     if (btn.action) document.getElementById('gamePlanBtn').addEventListener('click', btn.action);
     const injectBtn = document.getElementById('injectAiBuildBtn');
     if (injectBtn) injectBtn.addEventListener('click', injectAiBuild);
+    card.querySelectorAll('.gp-view-switch button').forEach(b => b.addEventListener('click', () => setGamePlanView(b.dataset.view)));
     const collapse = document.getElementById('gamePlanCollapseBtn');
     if (collapse) collapse.addEventListener('click', () => {
         gamePlanState.collapsed = !gamePlanState.collapsed;

@@ -9,6 +9,7 @@ La IA (game_plan.GamePlanService.suggest_picks) solo afina y explica a partir de
 siempre hay una recomendación aunque la IA tarde o no esté configurada.
 """
 import math
+import time
 import hashlib
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +24,12 @@ META_CANDIDATES = 30        # mejores del meta de tu rol que se consideran
 POOL_CANDIDATES = 20        # campeones con más maestría que se consideran
 LIST_SIZE = 5
 MIN_MATCHUP_GAMES = 50      # por debajo, el winrate de un matchup es ruido
+BAN_LIST_SIZE = 3
+BAN_POOL_MAINS = 3          # campeones de tu pool cuyos counters se miran para banear
+HISTORY_GAMES = 60          # partidas recientes de la Grieta que se miran para tu winrate real
+HISTORY_MIN_GAMES = 5       # por debajo, tu winrate con un campeón es ruido
+HISTORY_TTL = 600           # segundos que se reutiliza el historial
+SR_QUEUES = {400, 420, 430, 440, 490}   # normales y ranked de la Grieta del Invocador
 ROLE_NAMES = {"top": "Top", "jungle": "Jungla", "middle": "Mid", "bottom": "ADC", "support": "Support"}
 
 
@@ -49,6 +56,7 @@ def parse_draft(session: Dict[str, Any], champion_name: Callable[[int], Optional
             enemy_ids.append(p["championId"])
 
     my_pick_group, current_group, my_turn, my_locked = None, None, False, False
+    my_ban_pending, my_ban_turn = False, False
     for idx, group in enumerate(groups):
         for action in group:
             if action.get("type") == "ban" and action.get("completed") and action.get("championId"):
@@ -56,6 +64,9 @@ def parse_draft(session: Dict[str, Any], champion_name: Callable[[int], Optional
             if action.get("type") == "pick" and action.get("completed") and not action.get("isAllyAction") \
                     and action.get("championId") and action["championId"] not in enemy_ids:
                 enemy_ids.append(action["championId"])
+            if action.get("actorCellId") == my_cell and action.get("type") == "ban" and not action.get("completed"):
+                my_ban_pending = True
+                my_ban_turn = my_ban_turn or bool(action.get("isInProgress"))
             if action.get("actorCellId") == my_cell and action.get("type") == "pick":
                 my_pick_group = idx
                 my_locked = my_locked or bool(action.get("completed"))
@@ -81,6 +92,8 @@ def parse_draft(session: Dict[str, Any], champion_name: Callable[[int], Optional
         "my_champion_id": me["champion_id"] if me else 0,
         "my_locked": my_locked,
         "my_turn": my_turn and not my_locked,
+        "my_ban_pending": my_ban_pending,
+        "my_ban_turn": my_ban_turn,
         "turns_until_mine": turns_until_mine,
         "allies": allies,
         "enemy_ids": enemy_ids,
@@ -106,7 +119,8 @@ def team_needs(ally_ids: List[int]) -> Dict[str, bool]:
 
 
 def score_candidate(name: str, meta: Optional[Dict[str, Any]], enemy_matchups: Dict[str, Dict[str, Any]],
-                    needs: Dict[str, bool], mastery_points: int = 0, use_mastery: bool = False) -> Dict[str, Any]:
+                    needs: Dict[str, bool], mastery_points: int = 0, use_mastery: bool = False,
+                    history: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
     """
     Puntuación de un candidato y sus motivos.
     enemy_matchups: rival -> {campeón: {"winrate": winrate DEL RIVAL contra ese campeón, "games": n}}.
@@ -151,6 +165,17 @@ def score_candidate(name: str, meta: Optional[Dict[str, Any]], enemy_matchups: D
         score += min(4.0, math.log10(mastery_points / 1000.0 + 1.0) * 1.6)
         reasons.insert(0, f"{mastery_points // 1000}k de maestría")
 
+    # Tu winrate real reciente con el campeón (cuenta más que la maestría cuando hay partidas suficientes)
+    if history and history.get("games", 0) >= HISTORY_MIN_GAMES:
+        games, wr = history["games"], round(100.0 * history["wins"] / history["games"])
+        score += max(-3.0, min(3.0, (wr - 50) * 0.15))
+        if wr >= 55:
+            reasons.insert(0, f"{wr}% en tus últimas {games}")
+        elif wr <= 45:
+            reasons.insert(0, f"solo {wr}% en tus últimas {games}")
+        else:
+            reasons.append(f"{wr}% en tus últimas {games}")
+
     return {
         "champion": name,
         "slug": "".join(ch for ch in name.lower() if ch.isalnum()),
@@ -158,7 +183,54 @@ def score_candidate(name: str, meta: Optional[Dict[str, Any]], enemy_matchups: D
         "winrate": winrate,
         "tier": meta.get("tier") if meta else None,
         "reasons": reasons,
+        "history": history if history and history.get("games") else None,
     }
+
+
+def summarize_history(matches_data: Any, champion_name: Callable[[int], Optional[str]]) -> Dict[str, Dict[str, int]]:
+    """Campeón -> {"games", "wins"} en tus partidas recientes de la Grieta (historial del cliente)."""
+    games = (((matches_data or {}).get("games") or {}).get("games") or []) if isinstance(matches_data, dict) else []
+    out: Dict[str, Dict[str, int]] = {}
+    for g in games:
+        if g.get("mapId") not in (None, 11) or (g.get("queueId") is not None and g.get("queueId") not in SR_QUEUES):
+            continue
+        p = (g.get("participants") or [{}])[0]
+        name = champion_name(p.get("championId") or 0)
+        if not name:
+            continue
+        entry = out.setdefault(name, {"games": 0, "wins": 0})
+        entry["games"] += 1
+        entry["wins"] += int(bool((p.get("stats") or {}).get("win")))
+    return out
+
+
+def score_ban(name: str, meta: Optional[Dict[str, Any]], pool_matchups: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Puntuación de un baneo: lo fuerte que es en tu línea (meta) y cuánto les gana a tus mains.
+    pool_matchups: tu main -> {rival: {"winrate": winrate DE tu main contra ese rival, "games": n}}.
+    """
+    reasons: List[str] = []
+    score = 0.0
+    winrate = meta.get("winrate") if meta else None
+    if winrate is not None:
+        score += winrate - 50.0
+        if winrate >= 51.5:
+            reasons.append(f"{winrate}% WR en tu línea")
+    if meta and (meta.get("banrate") or 0) >= 10:
+        reasons.append(f"{meta['banrate']}% de baneo")
+    threats = []
+    for main, matchups in pool_matchups.items():
+        data = (matchups or {}).get(name)
+        if data and data.get("games", 0) >= MIN_MATCHUP_GAMES:
+            threats.append((round(data["winrate"], 1), main))
+    if threats:
+        score += sum(50.0 - wr for wr, _ in threats) * 1.2
+        wr, main = min(threats)
+        if wr <= 48.5:
+            reasons.insert(0, f"tu {main} tiene {wr}% contra él")
+    return {"champion": name, "slug": "".join(ch for ch in name.lower() if ch.isalnum()),
+            "score": round(score, 2), "winrate": winrate, "tier": meta.get("tier") if meta else None,
+            "reasons": reasons}
 
 
 # ------------------------------------------------------------------------------ asesor
@@ -167,6 +239,62 @@ class PickAdvisor:
     def __init__(self, lcu, lolalytics):
         self.lcu = lcu
         self.lolalytics = lolalytics
+        self._history_cache = None   # (momento, datos)
+
+    def _history(self) -> Dict[str, Dict[str, int]]:
+        """Tu winrate reciente por campeón (historial del cliente, sin API key); se reutiliza unos minutos."""
+        if self._history_cache and time.time() - self._history_cache[0] < HISTORY_TTL:
+            return self._history_cache[1]
+        data: Dict[str, Dict[str, int]] = {}
+        try:
+            me = self.lcu.request("GET", "/lol-summoner/v1/current-summoner") or {}
+            puuid = me.get("puuid")
+            if puuid:
+                games = []
+                for start in range(0, HISTORY_GAMES, 20):   # el cliente devuelve como mucho 20 por página
+                    page = self.lcu.request("GET", f"/lol-match-history/v1/products/lol/{puuid}/matches"
+                                                   f"?begIndex={start}&endIndex={start + 20}")
+                    chunk = ((page or {}).get("games") or {}).get("games") or []
+                    games += chunk
+                    if len(chunk) < 20:
+                        break
+                data = summarize_history({"games": {"games": games}}, get_ddragon().champion_name)
+        except Exception as e:
+            log.warning("No se pudo leer tu historial para el asesor de picks: %s", e)
+        self._history_cache = (time.time(), data)
+        return data
+
+    def _bans(self, role: str, tier: Dict[str, Any], mastery: Dict[int, int], allowed: Callable[[int], bool],
+              hovers: Dict[int, Any]) -> List[Dict[str, Any]]:
+        """Los 3 mejores baneos: fuertes en tu línea y/o que les ganan a tus mains."""
+        dd = get_ddragon()
+        meta_by_name = {c["name"]: c for c in tier.get("champions", [])}
+        mains = [dd.champion_name(cid) for cid, _ in sorted(mastery.items(), key=lambda kv: -kv[1])]
+        mains = [m for m in mains if m in meta_by_name][:BAN_POOL_MAINS] or [m for m in mains if m][:BAN_POOL_MAINS]
+
+        def fetch(main):
+            try:
+                return main, self.lolalytics.get_champion_counters(main, role).get("matchups") or {}
+            except Exception as e:
+                log.warning("Sin counters de %s para los baneos: %s", main, e)
+                return main, {}
+        pool_matchups = {}
+        if mains:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                pool_matchups = dict(pool.map(fetch, mains))
+
+        names = {c["name"] for c in sorted(tier.get("champions", []), key=lambda c: c.get("rank") or 999)[:META_CANDIDATES]}
+        for matchups in pool_matchups.values():
+            names.update(n for n, d in matchups.items()
+                         if d.get("games", 0) >= MIN_MATCHUP_GAMES and d.get("winrate", 50) < 48.5)
+        bans = []
+        for name in names:
+            cid = dd.champion_id(name)
+            if not cid or not allowed(cid) or cid in hovers:   # nunca sugerir banear lo que mira un aliado
+                continue
+            bans.append(score_ban(name, meta_by_name.get(name), pool_matchups))
+        bans.sort(key=lambda b: b["score"], reverse=True)
+        return bans[:BAN_LIST_SIZE]
 
     def _pickable_ids(self) -> Optional[set]:
         ids = self.lcu.request("GET", "/lol-champ-select/v1/pickable-champion-ids")
@@ -222,11 +350,14 @@ class PickAdvisor:
                 meta_list.append(decorate(score_candidate(c["name"], c, matchups, needs), cid))
 
         mastery = self._mastery()
+        history = self._history()
         pool_list = []
         for cid, points in sorted(mastery.items(), key=lambda kv: -kv[1])[:POOL_CANDIDATES]:
             name = dd.champion_name(cid)
             if name and allowed(cid):
-                pool_list.append(decorate(score_candidate(name, meta_by_name.get(name), matchups, needs, points, True), cid))
+                pool_list.append(decorate(score_candidate(name, meta_by_name.get(name), matchups, needs, points, True,
+                                                          history.get(name)), cid))
+        bans = self._bans(role, tier, mastery, allowed, hovers) if state["my_ban_pending"] else []
 
         meta_list.sort(key=lambda e: e["score"], reverse=True)
         pool_list.sort(key=lambda e: e["score"], reverse=True)
@@ -240,6 +371,7 @@ class PickAdvisor:
             "needs": needs,
             "meta": meta_list[:LIST_SIZE],
             "pool": pool_list[:LIST_SIZE],
+            "ban_suggestions": bans,
             # Momento de pedir la IA sola: tu turno (con el draft más completo posible), sin haber fijado
             "auto_ai": state["my_turn"],
         }

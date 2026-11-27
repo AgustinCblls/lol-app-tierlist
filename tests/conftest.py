@@ -18,8 +18,22 @@ FAKE_DDRAGON = {
         "62": {"id": "MonkeyKing", "name": "Wukong", "tags": ["Fighter", "Tank"], "info": {"attack": 8, "magic": 2}},
         "222": {"id": "Jinx", "name": "Jinx", "tags": ["Marksman"], "info": {"attack": 9, "magic": 4}},
     },
-    "styles": {"8200": {"name": "Sorcery", "icon": "x.png"}},
-    "runes": {"8229": {"style": 8200, "name": "Arcane Comet", "icon": "c.png"}},
+    "styles": {"8200": {"name": "Sorcery", "icon": "x.png"}, "8300": {"name": "Inspiration", "icon": "i.png"}},
+    "runes": {
+        # Sorcery: fila 0 (piedras angulares) y filas 1-3
+        "8229": {"style": 8200, "name": "Arcane Comet", "icon": "c.png", "slot": 0},
+        "8214": {"style": 8200, "name": "Summon Aery", "icon": "a.png", "slot": 0},
+        "8226": {"style": 8200, "name": "Manaflow Band", "icon": "m.png", "slot": 1},
+        "8275": {"style": 8200, "name": "Nimbus Cloak", "icon": "n.png", "slot": 1},
+        "8210": {"style": 8200, "name": "Transcendence", "icon": "t.png", "slot": 2},
+        "8237": {"style": 8200, "name": "Scorch", "icon": "s.png", "slot": 3},
+        "8236": {"style": 8200, "name": "Gathering Storm", "icon": "g.png", "slot": 3},
+        # Inspiration (secundaria)
+        "8351": {"style": 8300, "name": "Glacial Augment", "icon": "gl.png", "slot": 0},
+        "8304": {"style": 8300, "name": "Magical Footwear", "icon": "f.png", "slot": 1},
+        "8345": {"style": 8300, "name": "Biscuit Delivery", "icon": "b.png", "slot": 2},
+        "8347": {"style": 8300, "name": "Cosmic Insight", "icon": "ci.png", "slot": 3},
+    },
     "spells": {"4": {"id": "SummonerFlash", "name": "Flash"}},
     "shards": {},
     "items": {

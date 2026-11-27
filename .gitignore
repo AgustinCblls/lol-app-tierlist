@@ -10,3 +10,4 @@ dist/
 
 # Configuración local (atajo y riot_api_key): no se versiona
 config.json
+dist_backups/

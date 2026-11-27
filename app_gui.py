@@ -399,10 +399,16 @@ class AppAPI:
         if status == "in_game":
             # Se guarda la partida (y su estrategia, si ya la había) para seguir viéndola al terminar
             previous = self._game_snapshot.load()
-            same_game = previous and previous["data"].get("game_key") == self._game_key(result)
-            plan = previous["data"].get("game_plan") if same_game else None
-            # El draft de esta partida (picks y veredicto) también queda guardado
-            draft = self._draft_for_game(self._game_key(result)) or (previous["data"].get("draft") if same_game else None)
+            prev = previous["data"] if previous else {}
+            same_game = bool(previous) and self._same_game(prev.get("game_key"), self._game_key(result))
+            if same_game and self._player_count(result) < self._player_count(prev):
+                # Lista parcial (p. ej. al terminar la partida): se conserva la completa que ya estaba guardada
+                result = {**{k: v for k, v in prev.items() if k not in ("game_plan", "draft", "game_key")},
+                          "status": "in_game"}
+            plan = prev.get("game_plan") if same_game else None
+            # El draft de esta partida (picks y veredicto) también queda guardado; lo ya guardado no se pierde
+            draft = self._merge_drafts(self._draft_for_game(self._game_key(result)),
+                                       prev.get("draft") if same_game else None)
             self._game_snapshot.save({**result, "game_key": self._game_key(result), "game_plan": plan, "draft": draft})
         elif status in ("idle", "disconnected"):
             snapshot = self._game_snapshot.load()
@@ -422,6 +428,35 @@ class AppAPI:
         champs = sorted(str(p.get("champion_id") or p.get("champion_name")) for p in
                         (result.get("allies") or []) + (result.get("enemies") or []))
         return ",".join(champs)
+
+    @staticmethod
+    def _same_game(a: Optional[str], b: Optional[str]) -> bool:
+        """
+        Si dos claves de partida son la misma partida. En la pantalla de carga a veces falta algún jugador
+        (p. ej. 5 aliados y 4 rivales), así que basta con que compartan al menos 8 de los campeones.
+        """
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        sa, sb = set(a.split(",")) - {"None", ""}, set(b.split(",")) - {"None", ""}
+        small, big = sorted((sa, sb), key=len)
+        return len(sa & sb) >= 8 or (len(small) >= 5 and small <= big)
+
+    @staticmethod
+    def _player_count(result: Dict[str, Any]) -> int:
+        return len(result.get("allies") or []) + len(result.get("enemies") or [])
+
+    @staticmethod
+    def _merge_drafts(*drafts: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Junta picks y veredicto de varias fuentes, prefiriendo la vista que tenga análisis de la IA."""
+        merged = {}
+        for kind in ("picks", "verdict"):
+            views = [d[kind] for d in drafts if d and d.get(kind)]
+            with_ai = [v for v in views if v.get("ai") or v.get("ai_previous")]
+            if views:
+                merged[kind] = (with_ai or views)[0]
+        return merged or None
 
     def clear_last_game(self) -> bool:
         """Descarta la última partida guardada en Scouting."""
@@ -496,7 +531,7 @@ class AppAPI:
     def _plan_state(self, scout: Dict[str, Any]) -> Dict[str, Any]:
         key = self._game_key(scout)
         state = getattr(self, "_auto_plan", None)
-        if not state or state["game"] != key:
+        if not state or not self._same_game(state["game"], key):
             state = self._auto_plan = {"game": key, "seen": time.time(), "result": None}
         return state
 
@@ -508,7 +543,7 @@ class AppAPI:
         state = self._plan_state(scout)
         snapshot = self._game_snapshot.load()
         stored = (snapshot["data"].get("game_plan")
-                  if snapshot and snapshot["data"].get("game_key") == state["game"] else None)
+                  if snapshot and self._same_game(snapshot["data"].get("game_key"), state["game"]) else None)
         if stored:
             roles_changed = bool(stored.get("roles")) and stored["roles"] != self._roles_signature(scout)
             return {**stored, "cached": True, "roles_changed": roles_changed}
@@ -527,6 +562,32 @@ class AppAPI:
             snapshot = self._game_snapshot.load()
             return snapshot["data"].get("game_plan") if snapshot else None
         return getattr(self, "_last_plan", None)
+
+    def _base_runes_for(self, verdict: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Página de runas de Lolalytics de tu campeón en tu línea (punto de partida de las runas de la IA)."""
+        me = next((l for l in verdict.get("lanes") or [] if l.get("is_me")), None)
+        if not me:
+            return None
+        try:
+            build = self._lolalytics.get_champion_build(me["ally"], lane=me["lane"])
+            return self._game_plan.base_rune_page((build.get("most_popular") or {}).get("runes"), me["ally"], me["lane_name"])
+        except Exception as e:
+            log.warning("Sin página base de runas para %s: %s", me.get("ally"), e)
+            return None
+
+    def apply_ai_runes(self) -> Dict[str, Any]:
+        """Aplica en el cliente la página de runas que propuso la IA en el veredicto del draft."""
+        session = self._lcu.get_champ_select_session()
+        if not session:
+            return {"ok": False, "message": "Las runas solo se pueden cambiar durante la selección de campeones."}
+        verdict = getattr(self, "_last_verdict", None) or {}
+        runes = (verdict.get("ai") or {}).get("runes")
+        if not runes:
+            return {"ok": False, "message": "La IA todavía no propuso runas para este draft."}
+        p = runes["lcu_payload"]
+        ok = self._lcu.apply_rune_page(p["name"], p["primaryStyleId"], p["subStyleId"], p["selectedPerkIds"])
+        return {"ok": bool(ok), "message": "Runas de la IA aplicadas." if ok
+                else "No se pudieron aplicar las runas: ¿está abierto el cliente de LoL?"}
 
     def inject_ai_item_set(self) -> Dict[str, Any]:
         """Inyecta en la tienda del juego la build que recomendó la IA (botas, core y situacionales)."""
@@ -695,10 +756,10 @@ class AppAPI:
         memory = getattr(self, "_draft_memory", None) or {}
         if not (memory.get("picks") or memory.get("verdict")):
             return None
-        if memory.get("game_key"):
-            if memory["game_key"] != game_key:
-                return None
-        elif time.time() - memory.get("updated", 0) > self.DRAFT_MEMORY_SECONDS:
+        # La selección de campeones va justo antes de la partida: el draft reciente es el de esta partida,
+        # aunque la lista de jugadores llegue incompleta. Uno antiguo solo vale si coinciden los campeones.
+        recent = time.time() - memory.get("updated", 0) <= self.DRAFT_MEMORY_SECONDS
+        if not recent and not (memory.get("game_key") and self._same_game(memory["game_key"], game_key)):
             return None
         return {k: memory[k] for k in ("picks", "verdict") if memory.get(k)}
 
@@ -709,9 +770,9 @@ class AppAPI:
             return {"status": "idle"}
         draft = None
         snapshot = self._game_snapshot.load()
-        if snapshot and snapshot["data"].get("game_key") == self._game_key(scout):
+        if snapshot and self._same_game(snapshot["data"].get("game_key"), self._game_key(scout)):
             draft = snapshot["data"].get("draft")
-        draft = draft or self._draft_for_game(self._game_key(scout)) or {}
+        draft = self._merge_drafts(draft, self._draft_for_game(self._game_key(scout))) or {}
         view = draft.get(kind)
         if not view or view.get("status") != "ok":
             return {"status": "idle"}
@@ -720,10 +781,17 @@ class AppAPI:
 
     def _run_verdict_ai(self, key: str, verdict: Dict[str, Any], session_id: Any):
         try:
-            result = self._game_plan.analyze_draft(verdict)
+            result = self._game_plan.analyze_draft(verdict, self._base_runes_for(verdict))
         except Exception:
             log.exception("Error pidiendo el veredicto del draft a la IA")
             result = {"status": "error", "message": "Error inesperado al analizar el draft."}
+        # Con «Auto-runas» activado, la página de la IA reemplaza a la de Lolalytics (aún en la selección)
+        runes = result.get("runes") if result.get("status") == "ok" else None
+        if runes and getattr(self, "_auto_runes_enabled", False) and session_id == self._verdict_session:
+            p = runes["lcu_payload"]
+            ok = self._lcu.apply_rune_page(p["name"], p["primaryStyleId"], p["subStyleId"], p["selectedPerkIds"])
+            result["runes"] = {**runes, "applied": bool(ok)}
+            log.info("Runas de la IA %s automáticamente", "aplicadas" if ok else "NO aplicadas")
         with self._verdict_lock:
             self._verdict_pending.discard(key)
             if session_id != self._verdict_session:
@@ -733,11 +801,16 @@ class AppAPI:
             self._verdict_ai[key] = result
             if result.get("status") == "ok" and self._last_verdict and self._last_verdict.get("draft_key") == key:
                 self._last_verdict["ai"] = result
+            memory = getattr(self, "_draft_memory", None) or {}
+            view = memory.get("verdict")
+            if result.get("status") == "ok" and view and view.get("draft_key") == key and memory.get("session") == session_id:
+                # Si la respuesta llega con la selección ya cerrada, también queda guardada con la partida
+                memory["verdict"] = {**view, "ai": result, "ai_pending": False, "ai_error": None}
 
     def _verdict_for(self, scout: Dict[str, Any]) -> Optional[str]:
         """Resumen del veredicto del draft de esta misma partida (para el prompt de la estrategia)."""
         verdict = getattr(self, "_last_verdict", None)
-        if verdict and verdict.get("game_key") == self._game_key(scout):
+        if verdict and self._same_game(verdict.get("game_key"), self._game_key(scout)):
             return verdict_summary(verdict)
         return None
 
