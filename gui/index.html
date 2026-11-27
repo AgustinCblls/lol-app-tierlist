@@ -15,6 +15,7 @@
     <link rel="stylesheet" href="css/gameplan.css">
     <link rel="stylesheet" href="css/riotkey.css">
     <link rel="stylesheet" href="css/picks.css">
+    <link rel="stylesheet" href="css/verdict.css">
 </head>
 <body>
     <!-- Encabezado Superior -->
@@ -271,6 +272,9 @@
                     <!-- Asesor de picks (solo en la selección de campeones) -->
                     <div id="pickAdvisorCard" class="gp-card pk-card" style="display: none;"></div>
 
+                    <!-- Veredicto del draft (con los 10 campeones fijados) -->
+                    <div id="draftVerdictCard" class="gp-card dv-card" style="display: none;"></div>
+
                     <!-- Estrategia de partida generada por Claude -->
                     <div id="gamePlanCard" class="gp-card" style="display: none;"></div>
 
@@ -468,5 +472,6 @@
     <script src="js/gameplan.js"></script>
     <script src="js/riotkey.js"></script>
     <script src="js/picks.js"></script>
+    <script src="js/verdict.js"></script>
 </body>
 </html>

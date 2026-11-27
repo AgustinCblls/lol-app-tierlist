@@ -1,0 +1,41 @@
+/* Veredicto del draft (10 campeones fijados) */
+.dv-card { border-color: #7c3aed; background: linear-gradient(145deg, #1a1030, #0f172a); }
+
+.dv-badge { font-size: 12px; font-weight: 800; border-radius: 999px; padding: 2px 10px; margin-left: 6px; }
+.dv-badge.good { color: #4ade80; background: rgba(74, 222, 128, 0.12); }
+.dv-badge.bad { color: #f87171; background: rgba(248, 113, 113, 0.15); }
+.dv-badge.even { color: #fbbf24; background: rgba(251, 191, 36, 0.12); }
+
+.dv-bar { position: relative; height: 8px; border-radius: 999px; background: linear-gradient(90deg, #7f1d1d, #334155 50%, #14532d); margin: 4px 0 2px; overflow: hidden; }
+.dv-bar-fill { position: absolute; left: 0; top: 0; bottom: 0; border-right: 3px solid #f8fafc; background: transparent; }
+.dv-bar-mid { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: rgba(248, 250, 252, 0.35); }
+.dv-bar-labels { display: flex; justify-content: space-between; font-size: 10px; color: #64748b; margin-bottom: 10px; }
+
+.dv-warning { font-size: 12px; color: #fecaca; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.4); border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; }
+
+.dv-ai-row { display: flex; gap: 8px; font-size: 12px; margin-top: 4px; color: #cbd5e1; }
+.dv-ai-row strong { color: #e2e8f0; }
+
+.dv-lanes { display: grid; gap: 6px; margin-bottom: 10px; }
+.dv-lane { display: grid; grid-template-columns: 90px 1fr 110px; align-items: center; gap: 8px; background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 6px 10px; }
+.dv-lane.me { border-color: #818cf8; box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.25); }
+.dv-lane-name { font-size: 12px; font-weight: 700; color: #94a3b8; }
+.dv-vs { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dv-x { font-size: 11px; color: #64748b; }
+.dv-champ { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: #e2e8f0; }
+.dv-champ img { width: 24px; height: 24px; border-radius: 50%; }
+.dv-inferred { color: #fbbf24; font-weight: 800; cursor: help; }
+.dv-wr { text-align: right; font-size: 15px; font-weight: 800; }
+.dv-wr span { display: block; font-size: 10px; font-weight: 600; }
+.dv-wr.good2, .dv-wr.good { color: #4ade80; }
+.dv-wr.even { color: #fbbf24; }
+.dv-wr.bad, .dv-wr.bad2 { color: #f87171; }
+.dv-wr.none { color: #64748b; }
+.dv-note { grid-column: 1 / -1; font-size: 12px; color: #c7d2fe; }
+
+.dv-comp { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12px; color: #cbd5e1; margin-bottom: 6px; }
+.dv-alert { font-size: 12px; margin-top: 3px; }
+.dv-alert.good { color: #86efac; }
+.dv-alert.bad { color: #fca5a5; }
+.dv-foot { font-size: 10px; color: #64748b; margin-top: 8px; }
+.dv-frozen { font-size: 11px; color: #94a3b8; }

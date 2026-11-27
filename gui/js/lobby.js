@@ -29,6 +29,7 @@ function checkLoLStatus() {
         } else if (currentPhase === 'champ_select' && scoutTabActive) {
             // El asesor de picks se actualiza en cada ciclo (~3 s); el resto del scouting cada 2
             loadPickAdvice(false);
+            loadDraftVerdict(false);
             if (champSelectTicks % 2 === 0) refreshLobby();
         }
     });
@@ -60,6 +61,7 @@ function refreshLobby(force = false) {
             subtitle.innerText = 'Esperando partida (Selección de Campeones o Pantalla de Carga)...';
             hideGamePlan();
             hidePickAdvice();
+            hideDraftVerdict();
             return;
         }
 
@@ -68,7 +70,9 @@ function refreshLobby(force = false) {
 
         // Estrategia de Claude: el backend decide si ya hay datos suficientes y cachea por composición
         loadGamePlan(false);
-        if (data.status === 'champ_select') loadPickAdvice(false); else hidePickAdvice();
+        // En la carga, en partida y al terminar se siguen viendo los del draft de esta partida (guardados)
+        loadPickAdvice(false);
+        loadDraftVerdict(false);
 
         // Renderizar Balance de Equipos y Predicción de Victoria
         if (data.team_balance && balanceContainer) {

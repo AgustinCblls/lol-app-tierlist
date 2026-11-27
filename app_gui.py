@@ -18,6 +18,7 @@ from hotkey_manager import GlobalHotkeyManager
 from lcu_connector import LCUConnector, EVENT_CHAMP_SELECT, EVENT_GAMEFLOW_PHASE
 from lolalytics import LolalyticsClient
 from pick_advisor import PickAdvisor
+from draft_verdict import analyze_draft, parse_final_draft, verdict_summary
 from postgame_service import PostGameService
 from profile_service import ProfileService
 from roles import normalize_lane
@@ -61,6 +62,16 @@ class AppAPI:
         self._pick_lock = threading.Lock()
         self._pick_session = None        # gameId de la selección de campeones actual
         self._pick_auto_done = False     # la IA automática ya se pidió en tu turno de esta selección
+        # Veredicto del draft (10 campeones fijados): local + una consulta a la IA por selección
+        self._verdict_lock = threading.Lock()
+        self._verdict_local: Dict[str, Dict[str, Any]] = {}   # draft_key -> veredicto local
+        self._verdict_ai: Dict[str, Dict[str, Any]] = {}      # draft_key -> respuesta (o error) de la IA
+        self._verdict_pending: set = set()
+        self._verdict_session = None
+        self._verdict_auto_done = False
+        self._last_verdict: Optional[Dict[str, Any]] = None   # para la estrategia de la pantalla de carga
+        # Lo último que se mostró del draft (picks y veredicto): se guarda con la partida para seguir viéndolo
+        self._draft_memory: Dict[str, Any] = {}
         # Últimas vistas guardadas en disco: se muestran con el cliente cerrado o al terminar la partida
         self._profile_snapshot = SnapshotStore("last_profile")
         self._postgame_snapshot = SnapshotStore("last_postgame")
@@ -390,7 +401,9 @@ class AppAPI:
             previous = self._game_snapshot.load()
             same_game = previous and previous["data"].get("game_key") == self._game_key(result)
             plan = previous["data"].get("game_plan") if same_game else None
-            self._game_snapshot.save({**result, "game_key": self._game_key(result), "game_plan": plan})
+            # El draft de esta partida (picks y veredicto) también queda guardado
+            draft = self._draft_for_game(self._game_key(result)) or (previous["data"].get("draft") if same_game else None)
+            self._game_snapshot.save({**result, "game_key": self._game_key(result), "game_plan": plan, "draft": draft})
         elif status in ("idle", "disconnected"):
             snapshot = self._game_snapshot.load()
             if snapshot:
@@ -455,7 +468,10 @@ class AppAPI:
                 if waiting:
                     return waiting
 
-            result = self._game_plan.get_plan(self._last_scout, force=force)
+            plan_scout = self._last_scout
+            if in_game and self._verdict_for(scout):
+                plan_scout = {**scout, "draft_verdict": self._verdict_for(scout)}
+            result = self._game_plan.get_plan(plan_scout, force=force)
             if result.get("status") == "ok":
                 self._last_plan = result
             if in_game and result.get("status") in ("ok", "error"):
@@ -546,7 +562,7 @@ class AppAPI:
         """
         session = self._lcu.get_champ_select_session()
         if not session:
-            return {"status": "idle"}
+            return self._saved_draft_view("picks")
         try:
             advice = self._pick_advisor.analyze(session)
         except Exception:
@@ -580,6 +596,7 @@ class AppAPI:
                 latest = max(self._pick_ai.values(), key=lambda r: r.get("generated_at", 0))
                 advice["ai_previous"] = latest
         advice["ai_configured"] = self._game_plan.is_configured()
+        self._remember_draft("picks", advice, session_id)
         return advice
 
     def _run_pick_ai(self, key: str, advice: Dict[str, Any], session_id: Any = None):
@@ -600,6 +617,129 @@ class AppAPI:
                 if len(self._pick_ai_errors) > 30:
                     self._pick_ai_errors.clear()
                 self._pick_ai_errors[key] = result
+
+    def get_draft_verdict(self, force_ai: bool = False) -> Dict[str, Any]:
+        """
+        Veredicto del draft cuando los 10 campeones están fijados: matchups línea por línea, composición
+        y nota global (local, al instante) más la explicación de la IA, que se pide sola una vez por
+        selección de campeones (o con force_ai, el botón) y llega en segundo plano.
+        """
+        session = self._lcu.get_champ_select_session()
+        if not session:
+            return self._saved_draft_view("verdict")
+        try:
+            draft = parse_final_draft(session, get_ddragon().champion_name)
+        except Exception:
+            log.exception("Error leyendo el draft para el veredicto")
+            return {"status": "error", "message": "No se pudo leer el draft."}
+        if not draft["ready"]:
+            return {"status": "waiting",
+                    "message": "El veredicto del draft aparece cuando los 10 campeones estén fijados."}
+
+        key = draft["draft_key"]
+        session_id = session.get("gameId") or "-"
+        with self._verdict_lock:
+            if session_id != self._verdict_session:
+                self._verdict_session, self._verdict_auto_done = session_id, False
+                self._verdict_local, self._verdict_ai = {}, {}
+            verdict = self._verdict_local.get(key)
+        if verdict is None:
+            try:
+                verdict = analyze_draft(
+                    draft,
+                    lambda champ, lane: self._lolalytics.get_champion_counters(champ, lane).get("matchups") or {},
+                    self._scout._lane_pickrate)
+            except Exception:
+                log.exception("Error calculando el veredicto del draft")
+                return {"status": "error", "message": "No se pudo calcular el veredicto del draft."}
+            with self._verdict_lock:
+                self._verdict_local[key] = verdict
+
+        configured = self._game_plan.is_configured()
+        with self._verdict_lock:
+            auto = not self._verdict_auto_done
+            if configured and (force_ai or auto) and key not in self._verdict_pending and (
+                    force_ai or key not in self._verdict_ai):
+                if auto:
+                    self._verdict_auto_done = True
+                self._verdict_pending.add(key)
+                threading.Thread(target=self._run_verdict_ai, args=(key, verdict, session_id), daemon=True,
+                                 name="draft-ai").start()
+            ai = self._verdict_ai.get(key)
+            result = {**verdict, "ai_configured": configured, "ai_pending": key in self._verdict_pending,
+                      "ai": ai if ai and ai.get("status") == "ok" else None,
+                      "ai_error": ai if ai and ai.get("status") != "ok" else None}
+            if result["ai"] is None:
+                done = [r for r in self._verdict_ai.values() if r.get("status") == "ok"]
+                if done:
+                    result["ai_previous"] = max(done, key=lambda r: r.get("generated_at", 0))
+            self._last_verdict = {**verdict, "ai": result["ai"] or result.get("ai_previous")}
+        self._remember_draft("verdict", result, session_id, verdict["game_key"])
+        return result
+
+    # ------------------------------------------- draft guardado con la partida
+
+    DRAFT_MEMORY_SECONDS = 600  # sin veredicto (sin game_key), los picks valen para la partida que empiece pronto
+
+    def _remember_draft(self, kind: str, view: Dict[str, Any], session_id: Any, game_key: Optional[str] = None):
+        memory = getattr(self, "_draft_memory", None)
+        if memory is None or memory.get("session") != session_id:
+            memory = self._draft_memory = {"session": session_id}
+        memory[kind] = view
+        memory["updated"] = time.time()
+        if game_key:
+            memory["game_key"] = game_key
+
+    def _draft_for_game(self, game_key: str) -> Optional[Dict[str, Any]]:
+        """Picks y veredicto del draft que corresponde a esta partida (o None)."""
+        memory = getattr(self, "_draft_memory", None) or {}
+        if not (memory.get("picks") or memory.get("verdict")):
+            return None
+        if memory.get("game_key"):
+            if memory["game_key"] != game_key:
+                return None
+        elif time.time() - memory.get("updated", 0) > self.DRAFT_MEMORY_SECONDS:
+            return None
+        return {k: memory[k] for k in ("picks", "verdict") if memory.get(k)}
+
+    def _saved_draft_view(self, kind: str) -> Dict[str, Any]:
+        """Fuera de la selección: lo que se vio en el draft de la partida actual o de la última (solo lectura)."""
+        scout = getattr(self, "_last_scout", None) or {}
+        if scout.get("status") != "in_game":
+            return {"status": "idle"}
+        draft = None
+        snapshot = self._game_snapshot.load()
+        if snapshot and snapshot["data"].get("game_key") == self._game_key(scout):
+            draft = snapshot["data"].get("draft")
+        draft = draft or self._draft_for_game(self._game_key(scout)) or {}
+        view = draft.get(kind)
+        if not view or view.get("status") != "ok":
+            return {"status": "idle"}
+        return {**view, "frozen": True, "ai_pending": False, "ai": view.get("ai") or view.get("ai_previous"),
+                "ai_previous": None, "ai_error": None}
+
+    def _run_verdict_ai(self, key: str, verdict: Dict[str, Any], session_id: Any):
+        try:
+            result = self._game_plan.analyze_draft(verdict)
+        except Exception:
+            log.exception("Error pidiendo el veredicto del draft a la IA")
+            result = {"status": "error", "message": "Error inesperado al analizar el draft."}
+        with self._verdict_lock:
+            self._verdict_pending.discard(key)
+            if session_id != self._verdict_session:
+                return
+            if result.get("status") != "ok" and (self._verdict_ai.get(key) or {}).get("status") == "ok":
+                return  # un reintento fallido no borra el análisis que ya había
+            self._verdict_ai[key] = result
+            if result.get("status") == "ok" and self._last_verdict and self._last_verdict.get("draft_key") == key:
+                self._last_verdict["ai"] = result
+
+    def _verdict_for(self, scout: Dict[str, Any]) -> Optional[str]:
+        """Resumen del veredicto del draft de esta misma partida (para el prompt de la estrategia)."""
+        verdict = getattr(self, "_last_verdict", None)
+        if verdict and verdict.get("game_key") == self._game_key(scout):
+            return verdict_summary(verdict)
+        return None
 
     def get_ai_status(self, validate: bool = False) -> Dict[str, Any]:
         """Estado de la IA de la estrategia (proveedor, modelo y si la key funciona)."""

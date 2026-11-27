@@ -157,6 +157,33 @@ PICKS_SCHEMA = {
 }
 
 
+DRAFT_SYSTEM_PROMPT = """Eres un coach de draft de League of Legends. Los 10 campeones de una ranked ya están elegidos y la partida empieza en segundos. Con los matchups por línea (datos de Lolalytics) y las composiciones, explícame en español, de forma breve y concreta, cómo es el draft para MI equipo.
+
+- "headline": una frase con el veredicto (quién tiene mejor draft y por qué).
+- "win_condition": cómo gana mi equipo (qué fase, qué tipo de pelea o de mapa).
+- "power_curve": quién es más fuerte al principio y quién escala mejor, y en qué momento conviene pelear.
+- "synergies": la sinergia o combo más importante de cada equipo (engage, follow-up, protección...).
+- "danger": la mayor amenaza del rival y cómo evitarla.
+- "lanes": una nota corta por línea (usa los nombres de línea dados) sobre cómo se juega ese matchup.
+- Usa los porcentajes que te doy; no inventes números. Las posiciones marcadas como deducidas no están confirmadas: no las des por seguras. No recomiendes dodgear: solo describe el draft."""
+
+DRAFT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "headline": {"type": "string"},
+        "win_condition": {"type": "string"},
+        "power_curve": {"type": "string"},
+        "synergies": {"type": "string"},
+        "danger": {"type": "string"},
+        "lanes": {"type": "array", "items": {"type": "object", "properties": {
+            "lane": {"type": "string"}, "note": {"type": "string"}},
+            "required": ["lane", "note"], "additionalProperties": False}},
+    },
+    "required": ["headline", "win_condition", "power_curve", "synergies", "danger", "lanes"],
+    "additionalProperties": False,
+}
+
+
 class PlanError(Exception):
     """Error conocido del proveedor de IA, con un mensaje listo para mostrar al usuario."""
 
@@ -308,6 +335,7 @@ class GamePlanService:
             "matchup": matchup,
             "balance": balance,
             "my_champion_locked": in_game or bool(me.get("champion_locked", True)),
+            "draft_verdict": scout.get("draft_verdict") or None,
         }
 
     @staticmethod
@@ -347,6 +375,8 @@ class GamePlanService:
         if b:
             parts += ["", f"Probabilidad estimada de victoria de tu equipo: {b['ally_win_prob']}%. "
                           f"Daño aliado: {b['ally_damage']}. Daño rival: {b['enemy_damage']}."]
+        if ctx.get("draft_verdict"):
+            parts += ["", ctx["draft_verdict"]]
         base = ctx.get("base_build") or {}
         if base.get("core"):
             parts += ["", f"Build base de Lolalytics para {me['champion']}: inicio {', '.join(base.get('starting') or []) or '-'}; "
@@ -621,4 +651,58 @@ class GamePlanService:
             "",
             "Mi pool (por maestría):",
             *entries(advice.get("pool") or []),
+        ])
+
+    # ------------------------------------------------------------- draft
+
+    def analyze_draft(self, verdict: Dict[str, Any]) -> Dict[str, Any]:
+        """Explica el veredicto local del draft (draft_verdict.analyze_draft): una consulta por draft cerrado."""
+        provider = self.provider()
+        if not provider:
+            return {"status": "not_configured", "message": "Configura la IA con el botón «🧠 IA»."}
+        prompt = self.format_draft_prompt(verdict)
+        started = time.time()
+        try:
+            if provider == "gemini":
+                models = list(dict.fromkeys([self.model_for("gemini"), GEMINI_FALLBACK_MODEL]))
+                text, model = self._call_gemini(DRAFT_SYSTEM_PROMPT, prompt, DRAFT_SCHEMA, models, "veredicto del draft")
+            else:
+                text, model = self._call_claude(DRAFT_SYSTEM_PROMPT, prompt, DRAFT_SCHEMA, "veredicto del draft")
+            data = json.loads(text)
+        except PlanError as e:
+            return {"status": "error", "message": str(e)}
+        except (ValueError, KeyError) as e:
+            log.error("Respuesta del veredicto del draft inválida: %s", e)
+            return {"status": "error", "message": "La IA devolvió una respuesta que no se pudo leer."}
+
+        known = {l["lane_name"].lower(): l["lane_name"] for l in verdict.get("lanes") or []}
+        lanes = {}
+        for entry in data.get("lanes") or []:
+            name = known.get(str((entry or {}).get("lane", "")).strip().lower())
+            if name and entry.get("note") and name not in lanes:
+                lanes[name] = entry["note"]
+        elapsed = round(time.time() - started, 1)
+        log.info("Veredicto del draft de la IA en %ss con %s", elapsed, model)
+        return {"status": "ok", **{k: str(data.get(k) or "") for k in
+                                   ("headline", "win_condition", "power_curve", "synergies", "danger")},
+                "lanes": lanes, "model": model, "provider": PROVIDER_NAMES[provider],
+                "draft_key": verdict.get("draft_key"), "elapsed": elapsed, "generated_at": time.time()}
+
+    @staticmethod
+    def format_draft_prompt(verdict: Dict[str, Any]) -> str:
+        def lane(l: Dict[str, Any]) -> str:
+            wr = f"{l['winrate']}% para mi equipo en {l['games']} partidas" if l.get("winrate") is not None else "sin datos suficientes"
+            note = " (posición rival deducida)" if l.get("enemy_inferred") else ""
+            me = " <- MI LÍNEA" if l.get("is_me") else ""
+            return f"- {l['lane_name']}: {l['ally']} vs {l['enemy']}{note}: {wr}, {l['label'].lower()}{me}"
+
+        return "\n".join([
+            f"Veredicto estadístico: {verdict.get('label')} ({verdict.get('score'):+} puntos para mi equipo).",
+            "",
+            "Matchups por línea (mi campeón vs el rival):",
+            *[lane(l) for l in verdict.get("lanes") or []],
+            "",
+            f"Composición de mi equipo: {(verdict.get('allies_comp') or {}).get('summary', '-')}.",
+            f"Composición rival: {(verdict.get('enemies_comp') or {}).get('summary', '-')}.",
+            *[f"- {a['text']}" for a in verdict.get("alerts") or []],
         ])

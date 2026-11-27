@@ -1,0 +1,100 @@
+// 10. Veredicto del draft: con los 10 campeones fijados, matchups línea por línea, composición y nota global
+let verdictLoading = false;
+let verdictPoll = null;
+
+function verdictCard() {
+    return document.getElementById('draftVerdictCard');
+}
+
+function hideDraftVerdict() {
+    const card = verdictCard();
+    if (card) card.style.display = 'none';
+    clearTimeout(verdictPoll);
+}
+
+function verdictClass(label) {
+    return { 'Muy favorable': 'good2', 'Favorable': 'good', 'Parejo': 'even', 'Difícil': 'bad', 'Muy difícil': 'bad2' }[label] || 'none';
+}
+
+function verdictChamp(name, inferred) {
+    const slug = String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    return `<span class="dv-champ"><img src="https://cdn5.lolalytics.com/champx46/${escapeHtml(slug)}.webp" onerror="this.style.display='none'">${escapeHtml(name)}${inferred ? ' <span class="dv-inferred" title="Posición deducida: el cliente no la confirma en la selección">?</span>' : ''}</span>`;
+}
+
+function verdictAiBox(v) {
+    if (v.frozen && !v.ai) return '';
+    if (!v.ai_configured) return '<div class="pk-ai muted">✨ Configura la IA con el botón «🧠 IA» para que explique el draft.</div>';
+    const ai = v.ai || v.ai_previous;
+    const working = v.ai_pending ? '<div class="pk-ai-working"><span class="gp-spinner"></span>La IA está analizando el draft…</div>' : '';
+    const error = v.ai_error && !v.ai_pending
+        ? `<div class="pk-ai error">⚠️ ${escapeHtml(v.ai_error.message)} Pulsa «Analizar con IA» para reintentar.</div>` : '';
+    if (!ai) return error || `<div class="pk-ai">${working || '✨ Pulsa «Analizar con IA» para la explicación del draft.'}</div>`;
+    const row = (icon, title, text) => text ? `<div class="dv-ai-row"><span>${icon}</span><div><strong>${title}</strong> ${escapeHtml(text)}</div></div>` : '';
+    return `
+        ${error}
+        <div class="pk-ai ${v.ai ? '' : 'stale'}">
+            <div class="pk-ai-summary">✨ ${escapeHtml(ai.headline)}</div>
+            ${row('👑', 'Cómo ganamos:', ai.win_condition)}
+            ${row('📈', 'Fuerza en el tiempo:', ai.power_curve)}
+            ${row('🔗', 'Sinergias:', ai.synergies)}
+            ${row('⚠️', 'Peligro:', ai.danger)}
+            <div class="pk-ai-meta">${escapeHtml(ai.provider || 'IA')} • ${escapeHtml(ai.model || '')} • ${ai.elapsed}s${v.ai ? '' : ' • análisis anterior'}</div>
+            ${working}
+        </div>`;
+}
+
+function renderDraftVerdict(v) {
+    const card = verdictCard();
+    if (!card) return;
+    if (!v || v.status === 'idle' || v.status === 'waiting') return hideDraftVerdict();
+    card.style.display = 'block';
+    if (v.status !== 'ok') {
+        card.innerHTML = `<div class="gp-header"><div class="gp-title">⚖️ Veredicto del draft</div></div>
+            <div class="gp-status error">${escapeHtml(v.message || '')}</div>`;
+        return;
+    }
+
+    const ai = v.ai || v.ai_previous || {};
+    const notes = ai.lanes || {};
+    const lanes = v.lanes.map(l => `
+        <div class="dv-lane ${l.is_me ? 'me' : ''}">
+            <div class="dv-lane-name">${escapeHtml(l.lane_name)}${l.is_me ? ' (tú)' : ''}</div>
+            <div class="dv-vs">${verdictChamp(l.ally, l.ally_inferred)}<span class="dv-x">vs</span>${verdictChamp(l.enemy, l.enemy_inferred)}</div>
+            <div class="dv-wr ${verdictClass(l.label)}">${l.winrate != null ? `${l.winrate}%` : '—'}<span>${escapeHtml(l.label)}</span></div>
+            ${notes[l.lane_name] ? `<div class="dv-note">✨ ${escapeHtml(notes[l.lane_name])}</div>` : ''}
+        </div>`).join('');
+    // Barra: -8 (muy en contra) a +8 (muy a favor)
+    const pct = Math.max(0, Math.min(100, 50 + v.score * 6.25));
+    const alerts = (v.alerts || []).map(a => `<div class="dv-alert ${a.good ? 'good' : 'bad'}">${a.good ? '✅' : '⚠️'} ${escapeHtml(a.text)}</div>`).join('');
+    card.innerHTML = `
+        <div class="gp-header">
+            <div class="gp-title">⚖️ Veredicto del draft <span class="dv-badge ${v.label === 'Favorable' ? 'good' : v.label === 'Desfavorable' ? 'bad' : 'even'}">${escapeHtml(v.label)} ${v.score > 0 ? '+' : ''}${v.score}</span></div>
+            ${v.frozen ? '<span class="dv-frozen">📌 Del draft de esta partida</span>'
+                : `<button class="gp-btn" id="verdictAiBtn" ${v.ai_pending || !v.ai_configured ? 'disabled' : ''}>${v.ai_pending ? '⏳ Analizando…' : '✨ Analizar con IA'}</button>`}
+        </div>
+        <div class="dv-bar"><div class="dv-bar-fill" style="width: ${pct}%"></div><div class="dv-bar-mid"></div></div>
+        <div class="dv-bar-labels"><span>Rival mejor</span><span>Parejo</span><span>Nosotros mejor</span></div>
+        ${v.warning ? `<div class="dv-warning">🚨 ${escapeHtml(v.warning)}</div>` : ''}
+        ${verdictAiBox(v)}
+        <div class="dv-lanes">${lanes || '<div class="gp-status">Sin matchups para comparar.</div>'}</div>
+        <div class="dv-comp">
+            <div><span class="gp-build-label">Tu equipo</span> ${escapeHtml(v.allies_comp.summary)}</div>
+            <div><span class="gp-build-label">Rival</span> ${escapeHtml(v.enemies_comp.summary)}</div>
+        </div>
+        ${alerts}
+        <div class="dv-foot">Datos medios de Lolalytics para estos campeones; no tiene en cuenta el nivel de cada jugador.</div>`;
+    const btn = document.getElementById('verdictAiBtn');
+    if (btn) btn.addEventListener('click', () => loadDraftVerdict(true));
+}
+
+function loadDraftVerdict(forceAi = false) {
+    if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_draft_verdict) return;
+    if (verdictLoading && !forceAi) return;
+    verdictLoading = true;
+    clearTimeout(verdictPoll);
+    window.pywebview.api.get_draft_verdict(forceAi).then(v => {
+        verdictLoading = false;
+        renderDraftVerdict(v);
+        if (v && v.status === 'ok' && v.ai_pending) verdictPoll = setTimeout(() => loadDraftVerdict(false), 1500);
+    }).catch(() => { verdictLoading = false; });
+}

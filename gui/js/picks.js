@@ -21,6 +21,7 @@ function pickTurnBadge(a) {
 }
 
 function pickAiBox(a) {
+    if (a.frozen && !a.ai) return '';
     if (!a.ai_configured) {
         return `<div class="pk-ai muted">✨ Configura la IA con el botón «🧠 IA» para que analice el draft antes de tu turno.</div>`;
     }
@@ -83,8 +84,9 @@ function renderPickAdvice(a) {
     ].filter(Boolean).join(' · ');
     card.innerHTML = `
         <div class="gp-header">
-            <div class="gp-title">🎯 Qué pickear · ${escapeHtml(a.role_name)} ${pickTurnBadge(a)}</div>
-            <button class="gp-btn" id="pickAiBtn" ${a.ai_pending || !a.ai_configured ? 'disabled' : ''}>${a.ai_pending ? '⏳ Analizando…' : '✨ Analizar con IA'}</button>
+            <div class="gp-title">🎯 Qué pickear · ${escapeHtml(a.role_name)} ${a.frozen ? '' : pickTurnBadge(a)}</div>
+            ${a.frozen ? '<span class="dv-frozen">📌 Del draft de esta partida</span>'
+                : `<button class="gp-btn" id="pickAiBtn" ${a.ai_pending || !a.ai_configured ? 'disabled' : ''}>${a.ai_pending ? '⏳ Analizando…' : '✨ Analizar con IA'}</button>`}
         </div>
         <div class="pk-draft">${draft}</div>
         ${pickAiBox(a)}
