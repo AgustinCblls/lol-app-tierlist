@@ -77,6 +77,8 @@ function initDelegatedActions() {
             switchToBuild(el.dataset.champ, el.dataset.role || 'all');
         } else if (el.dataset.action === 'compare') {
             directCompareFromCounter(el.dataset.myChamp, el.dataset.enemyChamp);
+        } else if (el.dataset.action === 'hover-pick') {
+            hoverPick(el.dataset.champ);   // el botón está dentro de la fila: no abre la build
         }
     });
 }

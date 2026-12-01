@@ -660,6 +660,30 @@ class AppAPI:
         self._remember_draft("picks", advice, session_id)
         return advice
 
+    def hover_pick(self, champion: str) -> Dict[str, Any]:
+        """
+        Marca un campeón en tu pick pendiente (hover) para que lo vean tus aliados. Nunca lo fija:
+        el cliente solo lo bloquea si tú pulsas «Fijar».
+        """
+        session = self._lcu.get_champ_select_session()
+        if not session:
+            return {"ok": False, "message": "Solo se puede durante la selección de campeones."}
+        champion_id = get_ddragon().champion_id(champion or "")
+        my_cell = session.get("localPlayerCellId")
+        action = next((a for group in session.get("actions") or [] for a in group
+                       if a.get("actorCellId") == my_cell and a.get("type") == "pick" and not a.get("completed")), None)
+        if not champion_id:
+            return {"ok": False, "message": f"No reconozco a {champion}."}
+        if not action or action.get("id") is None:
+            return {"ok": False, "message": "Ya fijaste tu campeón (o no tienes pick en esta selección)."}
+        ok = self._lcu.request("PATCH", f"/lol-champ-select/v1/session/actions/{action['id']}",
+                               json={"championId": champion_id})
+        if ok is None:
+            log.warning("No se pudo marcar a %s en la selección", champion)
+            return {"ok": False, "message": f"El cliente no dejó marcar a {champion} (¿lo tienes disponible?)."}
+        log.info("Hover en la selección: %s", champion)
+        return {"ok": True, "message": f"👀 {champion} marcado para tu equipo (no está fijado)."}
+
     def _run_pick_ai(self, key: str, advice: Dict[str, Any], session_id: Any = None):
         try:
             result = self._game_plan.suggest_picks(advice)

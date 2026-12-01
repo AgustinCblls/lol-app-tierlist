@@ -1,4 +1,5 @@
 import json
+import math
 import time
 from types import SimpleNamespace
 
@@ -41,16 +42,29 @@ def test_parse_draft_turns_and_picks():
     assert d["draft_key"] != parse_draft(other, NAMES.get)["draft_key"]
 
 
-def test_score_uses_matchups_needs_and_mastery():
-    matchups = {"Zed": {"Lux": {"winrate": 45.0, "games": 900}, "Malphite": {"winrate": 52.0, "games": 30}}}
-    lux = score_candidate("Lux", {"winrate": 51.0, "tier": "A"}, matchups, {"ap": True})
+def test_score_uses_lane_matchup_needs_and_mastery():
+    lux = score_candidate("Lux", {"winrate": 51.0, "tier": "A"}, {"opponent": "Zed", "winrate": 55.0, "games": 900},
+                          {"ap": True})
     assert "55.0% vs Zed" in lux["reasons"] and "tu equipo no tiene daño AP" in lux["reasons"]
-    assert lux["score"] == round(1.0 + 5.0 * 0.8 + 1.5, 2)
+    # Con 900 partidas el matchup se acerca un poco a su winrate habitual: (900*55 + 300*51) / 1200 = 54
+    assert lux["lane_wr"] == 54.0
+    assert lux["breakdown"] == {"meta": 1.0, "matchup": 4.5, "team": 1.5}   # el rival de línea pesa x1.5
+    assert lux["score"] == 7.0
     # Pocas partidas en el matchup: no cuenta
-    malph = score_candidate("Malphite", {"winrate": 50.0}, matchups, {})
-    assert malph["score"] == 0.0
-    pool = score_candidate("Jinx", None, matchups, {}, mastery_points=200000, use_mastery=True)
+    malph = score_candidate("Malphite", {"winrate": 50.0}, {"opponent": "Zed", "winrate": 60.0, "games": 30}, {})
+    assert malph["score"] == 0.0 and malph["lane_wr"] is None
+    pool = score_candidate("Jinx", None, None, {}, mastery_points=200000, use_mastery=True)
     assert pool["reasons"][0] == "200k de maestría" and "poco jugado en este rol" in pool["reasons"]
+    # Fuera de su rol habitual, tu maestría cuenta menos (es del campeón, no del rol)
+    assert pool["breakdown"] == {"meta": -3.0, "you": round(min(4.0, math.log10(201) * 1.6) * 0.3, 1)}
+
+
+def test_niche_picks_count_less():
+    niche = score_candidate("Zilean", {"winrate": 55.5, "pickrate": 0.25}, None, {})
+    assert "pick de nicho (0.25% de pick)" in niche["reasons"]
+    assert niche["breakdown"]["meta"] == 2.5          # 51.5 + (55.5 - 51.5) * 0.25 - 50
+    common = score_candidate("Darius", {"winrate": 52.9, "pickrate": 7.0}, None, {})
+    assert common["breakdown"]["meta"] == 2.9 and common["score"] > niche["score"]
 
 
 def test_team_needs():
@@ -95,24 +109,42 @@ def test_no_role_message():
 
 
 ADVICE = {"draft_key": "k1", "role_name": "Mid", "my_role": "middle", "allies_picked": ["Wukong"], "enemies": ["Zed"],
-          "bans": [], "needs": {"ap": True},
+          "bans": [], "needs": {"ap": True}, "lane_opponent": {"champion": "Zed", "inferred": True}, "lane_mode": "counter",
           "meta": [{"champion": "Lux", "winrate": 51.0, "reasons": ["55.0% vs Zed"]}],
+          "lane": [{"champion": "Malphite", "winrate": 50.5, "reasons": ["56.0% vs Zed"]}],
           "pool": [{"champion": "Jinx", "winrate": None, "reasons": ["300k de maestría"]}]}
 
 
-def test_suggest_picks_only_keeps_candidates(monkeypatch):
+def fake_gemini(monkeypatch, answer):
     monkeypatch.setattr(game_plan, "get_setting", lambda key, default=None: "AQ.k" if key == "gemini_api_key" else default)
     svc = GamePlanService()
     calls = []
-    answer = {"summary": "Lux", "meta": [{"champion": "Lux", "reason": "gana a Zed"}, {"champion": "Yasuo", "reason": "x"}],
-              "pool": [{"champion": "Jinx", "reason": "tu main"}]}
     models = SimpleNamespace(generate_content=lambda **kw: calls.append(kw) or SimpleNamespace(text=json.dumps(answer)))
     monkeypatch.setattr(svc, "_get_client", lambda provider: SimpleNamespace(models=models))
+    return svc, calls
+
+
+def test_suggest_picks_only_keeps_candidates(monkeypatch):
+    answer = {"best": {"champion": "Malphite", "reason": "le gana a Zed y da frontline"}, "summary": "s",
+              "meta": [{"champion": "Lux", "reason": "gana a Zed"}, {"champion": "Yasuo", "reason": "x"}],
+              "pool": [{"champion": "Jinx", "reason": "tu main"}]}
+    svc, calls = fake_gemini(monkeypatch, answer)
     result = svc.suggest_picks(ADVICE)
     assert result["status"] == "ok" and [e["champion"] for e in result["meta"]] == ["Lux"]  # Yasuo no era candidato
     assert result["pool"][0]["reason"] == "tu main" and result["draft_key"] == "k1"
+    assert result["best"] == {"champion": "Malphite", "reason": "le gana a Zed y da frontline"}  # de la 3.ª lista
     assert calls[0]["model"] == game_plan.DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"  # el de más cuota
-    assert "El rival ya eligió: Zed" in calls[0]["contents"] and "55.0% vs Zed" in calls[0]["contents"]
+    prompt = calls[0]["contents"]
+    assert "El rival ya eligió: Zed" in prompt and "55.0% vs Zed" in prompt
+    assert "Mi rival de línea (deducido por su campeón): Zed" in prompt and "Counters de Zed en mi línea" in prompt
+
+
+def test_suggest_picks_best_outside_lists_is_dropped_and_blind_prompt(monkeypatch):
+    answer = {"best": {"champion": "Yasuo", "reason": "x"}, "summary": "s", "meta": [], "pool": []}
+    svc, calls = fake_gemini(monkeypatch, answer)
+    blind = {**ADVICE, "lane_opponent": None, "lane_mode": "blind"}
+    assert svc.suggest_picks(blind)["best"] is None
+    assert "elijo a ciegas" in calls[0]["contents"] and "Picks más seguros a ciegas" in calls[0]["contents"]
 
 
 def make_api(advice, ai_result):

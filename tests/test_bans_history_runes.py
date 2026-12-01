@@ -166,3 +166,29 @@ def test_analyze_draft_returns_runes_and_sends_catalog(monkeypatch):
     assert result["runes"]["keystone"]["name"] == "Summon Aery"
     prompt = calls[0]["contents"]
     assert "Página base de Lolalytics: Sorcery — Arcane Comet" in prompt and "- Sorcery: Arcane Comet, Summon Aery |" in prompt
+
+
+def test_global_bans_most_banned_and_absurd_winrate():
+    from pick_advisor import global_bans
+    overall = {"champions": [{"name": "Zed", "banrate": 30.0, "winrate": 50.5, "lane": "middle", "tier": "A"},
+                             {"name": "Malphite", "banrate": 20.0, "winrate": 52.0, "lane": "top"},
+                             {"name": "Lux", "banrate": 12.0, "winrate": 51.0, "lane": "support"},
+                             {"name": "Jinx", "banrate": 3.0, "winrate": 52.0, "lane": "bottom"}]}
+    lanes = {"jungle": {"average_winrate": 51.5, "champions": [
+                 {"name": "Wukong", "winrate": 55.0, "pickrate": 4.0, "tier": "S+"},
+                 {"name": "Jinx", "winrate": 58.0, "pickrate": 0.3}]},          # nicho: no cuenta
+             "bottom": {"average_winrate": 51.5, "champions": [{"name": "Jinx", "winrate": 52.0, "pickrate": 9.0}]}}
+    out = global_bans(overall, lanes, skip=lambda n: n == "Malphite")       # Malphite: lo mira un aliado
+    assert [b["champion"] for b in out["most_banned"]] == ["Zed", "Lux"]    # Jinx: poco baneada
+    assert out["most_banned"][0]["reasons"][0] == "30.0% de baneo"
+    assert [b["champion"] for b in out["op"]] == ["Wukong"]
+    assert out["op"][0]["lane_name"] == "Jungla" and "+3.5 sobre la media" in out["op"][0]["reasons"][0]
+
+
+def test_analyze_returns_global_bans_only_in_ban_phase():
+    advice = PickAdvisor(FakeLCU(), FakeLola()).analyze(ban_session())
+    assert set(advice["ban_global"]) == {"most_banned", "op"}
+    lane = {b["champion"] for b in advice["ban_suggestions"]}
+    assert not lane & {b["champion"] for b in advice["ban_global"]["most_banned"] + advice["ban_global"]["op"]}
+    done = PickAdvisor(FakeLCU(), FakeLola()).analyze(ban_session(my_ban_done=True))
+    assert done["ban_global"] == {"most_banned": [], "op": []}

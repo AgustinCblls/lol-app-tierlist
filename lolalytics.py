@@ -662,6 +662,10 @@ class LolalyticsClient:
         }
         return result
 
+    def cached_champion_counters(self, champion_name: str, lane: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Los counters si ya están en caché, sin descargarlos (None si hay que pedirlos)."""
+        return self._cache.get(f"counters2:{champion_name.lower()}:{normalize_lane(lane) or 'all'}")
+
     def get_champion_counters(self, champion_name: str, lane: Optional[str] = None) -> Dict[str, Any]:
         """
         Extrae los counters directos de un campeón desde Lolalytics:

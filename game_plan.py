@@ -176,29 +176,34 @@ def _champion_ready(name: Optional[str]) -> bool:
 
 
 PICKS_SYSTEM_PROMPT = """Eres un coach de draft de League of Legends. Estoy en la selección de campeones de una ranked \
-y tengo pocos segundos para elegir. Con el draft actual y dos listas de candidatos, recomiéndame qué pickear.
+y tengo pocos segundos para elegir. Con el draft actual y las listas de candidatos, recomiéndame qué pickear.
 
+- "best": tu recomendación final, UN solo campeón de cualquiera de las listas: el que elegirías tú en mi lugar. \
+Pesa sobre todo el matchup contra mi rival de línea (o, si aún no eligió, que no me puedan counterear fácil), \
+luego lo que necesita mi equipo y mi experiencia con el campeón. "reason": por qué, en una frase.
 - "meta": hasta 3 campeones de la lista "Mejores picks del meta", del mejor al peor.
 - "pool": hasta 3 campeones de la lista "Mi pool", del mejor al peor.
-- Usa SOLO campeones de esas listas, con el nombre exacto.
+- Usa SOLO campeones de las listas, con el nombre exacto.
 - Cada "reason" en español, una frase corta y concreta: contra qué rival gana, qué aporta a la composición \
-o qué riesgo tiene. Usa los datos de las listas, no inventes porcentajes.
-- "summary": una frase con tu recomendación principal."""
+o qué riesgo tiene. Usa los datos de las listas, no inventes porcentajes. "pick de nicho" significa que casi \
+nadie lo juega en ese rol y su winrate es de especialistas.
+- "summary": una frase sobre el draft para mí (qué necesita mi equipo o qué evitar)."""
+
+_PICK_ITEM = {"type": "object", "properties": {"champion": {"type": "string"}, "reason": {"type": "string"}},
+              "required": ["champion", "reason"], "additionalProperties": False}
 
 PICKS_SCHEMA = {
     "type": "object",
     "properties": {
+        "best": _PICK_ITEM,
         "summary": {"type": "string"},
-        "meta": {"type": "array", "items": {"type": "object", "properties": {
-            "champion": {"type": "string"}, "reason": {"type": "string"}},
-            "required": ["champion", "reason"], "additionalProperties": False}},
-        "pool": {"type": "array", "items": {"type": "object", "properties": {
-            "champion": {"type": "string"}, "reason": {"type": "string"}},
-            "required": ["champion", "reason"], "additionalProperties": False}},
+        "meta": {"type": "array", "items": _PICK_ITEM},
+        "pool": {"type": "array", "items": _PICK_ITEM},
     },
-    "required": ["summary", "meta", "pool"],
+    "required": ["best", "summary", "meta", "pool"],
     "additionalProperties": False,
 }
+PICKS_PROMPT_LIST_SIZE = 8   # candidatos de cada lista que ve la IA
 
 
 DRAFT_SYSTEM_PROMPT = """Eres un coach de draft de League of Legends. Los 10 campeones de una ranked ya están elegidos y la partida empieza en segundos. Con los matchups por línea (datos de Lolalytics) y las composiciones, explícame en español, de forma breve y concreta, cómo es el draft para MI equipo.
@@ -693,7 +698,8 @@ class GamePlanService:
         provider = self.provider()
         if not provider:
             return {"status": "not_configured", "message": "Configura la IA con el botón «🧠 IA»."}
-        candidates = {c["champion"] for c in (advice.get("meta") or []) + (advice.get("pool") or [])}
+        candidates = {c["champion"] for key in ("meta", "lane", "pool")
+                      for c in (advice.get(key) or [])[:PICKS_PROMPT_LIST_SIZE]}
         if not candidates:
             return {"status": "error", "message": "No hay candidatos para analizar."}
 
@@ -722,9 +728,12 @@ class GamePlanService:
                     out.append({"champion": name, "reason": (e or {}).get("reason", "")})
             return out
 
+        best = (data.get("best") or {})
+        best = ({"champion": best["champion"], "reason": best.get("reason", "")}
+                if best.get("champion") in candidates else None)   # nada fuera de las listas
         elapsed = round(time.time() - started, 1)
         log.info("Picks de la IA en %ss con %s", elapsed, model)
-        return {"status": "ok", "summary": data.get("summary", ""), "meta": valid(data.get("meta")),
+        return {"status": "ok", "best": best, "summary": data.get("summary", ""), "meta": valid(data.get("meta")),
                 "pool": valid(data.get("pool")), "model": model, "provider": PROVIDER_NAMES[provider],
                 "draft_key": advice.get("draft_key"), "elapsed": elapsed, "generated_at": time.time()}
 
@@ -732,24 +741,35 @@ class GamePlanService:
     def format_picks_prompt(advice: Dict[str, Any]) -> str:
         def entries(items: List[Dict[str, Any]]) -> List[str]:
             out = []
-            for c in items:
+            for c in (items or [])[:PICKS_PROMPT_LIST_SIZE]:
                 wr = f"{c['winrate']}% WR en el rol" if c.get("winrate") is not None else "sin datos en el rol"
                 out.append(f"- {c['champion']} ({wr}; {', '.join(c.get('reasons') or []) or 'sin notas'})")
             return out or ["- (ninguno)"]
 
         needs = [label for key, label in (("ap", "daño AP"), ("ad", "daño AD"), ("tank", "frontline")) if (advice.get("needs") or {}).get(key)]
+        opponent = (advice.get("lane_opponent") or {}).get("champion")
+        if opponent:
+            lane_line = f"Mi rival de línea (deducido por su campeón): {opponent}. Elijo sabiendo contra quién juego."
+            lane_title = f"Counters de {opponent} en mi línea (los que mejor le ganan):"
+        else:
+            lane_line = "Mi rival de línea aún no eligió: elijo a ciegas y me pueden counterear."
+            lane_title = "Picks más seguros a ciegas (los que menos se pueden counterear):"
         return "\n".join([
             f"Mi rol: {advice.get('role_name') or advice.get('my_role')}.",
+            lane_line,
             f"Mi equipo ya eligió: {', '.join(advice.get('allies_picked') or []) or 'nadie'}.",
             f"El rival ya eligió: {', '.join(advice.get('enemies') or []) or 'nadie'}.",
             f"Baneados: {', '.join(advice.get('bans') or []) or 'ninguno'}.",
             f"A mi equipo le falta: {', '.join(needs) or 'nada en particular'}.",
             "",
             "Mejores picks del meta para mi rol (candidatos, con datos de Lolalytics):",
-            *entries(advice.get("meta") or []),
+            *entries(advice.get("meta")),
+            "",
+            lane_title,
+            *entries(advice.get("lane")),
             "",
             "Mi pool (por maestría):",
-            *entries(advice.get("pool") or []),
+            *entries(advice.get("pool")),
         ])
 
     # ------------------------------------------------------------- draft

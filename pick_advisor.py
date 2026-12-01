@@ -1,31 +1,57 @@
 """
 Asesor de picks para la selección de campeones (draft de ranked).
 
-Calcula en local, al instante, dos listas de campeones que puedes elegir ahora mismo:
-- "meta": los mejores de tu rol según Lolalytics, con su ventaja contra los rivales ya elegidos
+Calcula en local, al instante, tres listas de campeones que puedes elegir ahora mismo:
+- "meta": los mejores de tu rol según Lolalytics, con su matchup contra tu rival de línea
   y lo que le falta a tu equipo (daño AP/AD, frontline).
-- "pool": tus campeones (maestría), ordenados por esos mismos criterios más tu experiencia con ellos.
+- "lane": si tu rival de línea ya eligió, sus counters (los que mejor le ganan en tu línea); si no,
+  los picks más seguros a ciegas (los que menos se pueden counterear).
+- "pool": tus campeones (maestría), con esos mismos criterios más tu experiencia con ellos.
+Cada candidato trae el desglose de su puntuación y "best" es la mejor opción de las tres listas.
 La IA (game_plan.GamePlanService.suggest_picks) solo afina y explica a partir de estas listas, así que
 siempre hay una recomendación aunque la IA tarde o no esté configurada.
 """
 import math
 import time
+import threading
 import hashlib
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ddragon import get_ddragon
+from positions import infer_team_positions
 from roles import normalize_lane
 
 log = logging.getLogger(__name__)
 
 META_CANDIDATES = 30        # mejores del meta de tu rol que se consideran
 POOL_CANDIDATES = 20        # campeones con más maestría que se consideran
-LIST_SIZE = 5
+LIST_SIZE = 10              # por lista (la interfaz muestra 5 y el resto con «Ver más»)
 MIN_MATCHUP_GAMES = 50      # por debajo, el winrate de un matchup es ruido
+MATCHUP_PRIOR_GAMES = 300   # con pocas partidas, el winrate de un matchup se acerca al del campeón
+LANE_MATCHUP_WEIGHT = 1.5   # tu rival de línea pesa más que la fuerza general en el meta
+MIN_LANE_PICKRATE = 0.3     # % de pick mínimo en tu línea para dar a un rival por tu rival de línea
+COUNTER_MIN_GAMES = 100     # partidas mínimas para listar a alguien como counter de tu rival
+BLIND_META_CANDIDATES = 12  # candidatos cuyo riesgo a ciegas se calcula (sus páginas de counters)
+BLIND_POOL_CANDIDATES = 8
+PREFETCH_WORKERS = 4        # descargas de Lolalytics en paralelo en segundo plano (frena las ráfagas)
+COMMON_PICKRATE = 1.0       # % de pick en tu línea para contar como rival habitual al elegir a ciegas
+BLIND_WEIGHT = 0.6          # peso de tus peores matchups cuando aún no sabes contra quién juegas
+SAFE_BLIND_RISK = -2.5      # a partir de aquí (puntos), un pick se considera seguro a ciegas
+HARD_COUNTER_DELTA = -3.0   # puntos por debajo de su winrate para considerar a un rival counter duro
+SAFE_MIN_GAMES = 3000       # partidas (contra rivales habituales) para afirmar que un pick es seguro a ciegas
+NICHE_PICKRATE = 1.0        # % de pick: por debajo, su winrate viene sobre todo de especialistas
+LOLALYTICS_AVERAGE = 51.5   # winrate medio en Lolalytics (Esmeralda+): los picks de nicho se acercan a él
+MIN_ROLE_FIT = 0.3          # lo mínimo que cuenta tu experiencia con un campeón fuera de su rol habitual
+FAILED_FETCH_TTL = 600      # segundos sin reintentar una página de Lolalytics que falló
 BAN_LIST_SIZE = 3
 BAN_POOL_MAINS = 3          # campeones de tu pool cuyos counters se miran para banear
+GLOBAL_BAN_SIZE = 3         # "más baneados" y "winrate absurdo" (todas las líneas)
+MOST_BANNED_MIN = 8.0       # % de baneo mínimo para entrar en "más baneados"
+OP_WINRATE_MARGIN = 2.0     # puntos por encima del winrate medio de Lolalytics para ser "absurdo"
+OP_MIN_PICKRATE = 1.0       # % de pickrate mínimo (por debajo, el winrate es de especialistas)
+ALL_LANES = ("top", "jungle", "middle", "bottom", "support")
 HISTORY_GAMES = 60          # partidas recientes de la Grieta que se miran para tu winrate real
 HISTORY_MIN_GAMES = 5       # por debajo, tu winrate con un campeón es ruido
 HISTORY_TTL = 600           # segundos que se reutiliza el historial
@@ -118,73 +144,144 @@ def team_needs(ally_ids: List[int]) -> Dict[str, bool]:
     }
 
 
-def score_candidate(name: str, meta: Optional[Dict[str, Any]], enemy_matchups: Dict[str, Dict[str, Any]],
-                    needs: Dict[str, bool], mastery_points: int = 0, use_mastery: bool = False,
-                    history: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+def shrink_winrate(winrate: float, games: int, base: float) -> float:
+    """Winrate de un matchup acercado al del propio campeón cuando hay pocas partidas (estimación bayesiana)."""
+    return (games * winrate + MATCHUP_PRIOR_GAMES * base) / (games + MATCHUP_PRIOR_GAMES)
+
+
+def blind_risk(matchups: Dict[str, Dict[str, Any]], base: float, common: set) -> Optional[Dict[str, Any]]:
     """
-    Puntuación de un candidato y sus motivos.
-    enemy_matchups: rival -> {campeón: {"winrate": winrate DEL RIVAL contra ese campeón, "games": n}}.
+    Cuánto te pueden counterear si eliges antes que tu rival de línea: la media de tus 3 peores matchups
+    (en puntos respecto a tu propio winrate) contra los rivales habituales de tu línea que el enemigo
+    todavía puede elegir. matchups: rival -> {"winrate": winrate DEL CANDIDATO contra él, "games": n}.
+    None si no hay datos suficientes.
+    """
+    rows, games = [], 0
+    for opponent, data in (matchups or {}).items():
+        if opponent in common and data.get("games", 0) >= MIN_MATCHUP_GAMES:
+            delta = shrink_winrate(data["winrate"], data["games"], base) - base
+            rows.append((delta, opponent, round(data["winrate"], 1)))
+            games += data["games"]
+    if len(rows) < 3:
+        return None
+    rows.sort()
+    worst = rows[:3]
+    return {"risk": round(sum(delta for delta, _, _ in worst) / len(worst), 2), "games": games,
+            "counters": [{"champion": opp, "winrate": wr} for delta, opp, wr in worst if delta <= HARD_COUNTER_DELTA]}
+
+
+def score_candidate(name: str, meta: Optional[Dict[str, Any]], matchup: Optional[Dict[str, Any]],
+                    needs: Optional[Dict[str, bool]], mastery_points: int = 0, use_mastery: bool = False,
+                    history: Optional[Dict[str, int]] = None, blind: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """
+    Puntuación de un candidato, sus motivos y el desglose ("breakdown": meta, matchup, blind, team, you).
+    matchup: {"opponent": tu rival de línea, "winrate": winrate DEL CANDIDATO contra él, "games": n} o None.
+    blind: resultado de blind_risk (solo si aún no sabes contra quién juegas) o None.
     """
     dd = get_ddragon()
+    needs = needs or {}
     reasons: List[str] = []
-    score = 0.0
+    parts: Dict[str, float] = {}
 
     winrate = meta.get("winrate") if meta else None
+    base = winrate if winrate is not None else 50.0
+    # Lo habitual que es el campeón en este rol (1 = normal): la maestría y tu historial son del campeón,
+    # no del rol, así que cuentan menos si casi no se juega aquí (un main de Ahri mid no lo es de Ahri top)
+    role_fit = 1.0
     if winrate is not None:
-        score += (winrate - 50.0)
-    elif use_mastery:
-        score -= 3.0
+        strength = winrate
+        pickrate = meta.get("pickrate")
+        if pickrate is not None and pickrate < NICHE_PICKRATE:
+            # Poco elegido: lo juegan sobre todo sus especialistas, así que su winrate se toma con cautela
+            strength = LOLALYTICS_AVERAGE + (winrate - LOLALYTICS_AVERAGE) * max(pickrate, 0.0) / NICHE_PICKRATE
+            role_fit = max(MIN_ROLE_FIT, pickrate / NICHE_PICKRATE)
+            reasons.append(f"pick de nicho ({pickrate}% de pick)")
+        parts["meta"] = strength - 50.0
+    else:
+        parts["meta"] = -3.0
+        role_fit = MIN_ROLE_FIT
         reasons.append("poco jugado en este rol")
 
-    advantages = []
-    for enemy, matchups in enemy_matchups.items():
-        data = (matchups or {}).get(name)
-        if data and data.get("games", 0) >= MIN_MATCHUP_GAMES:
-            advantages.append((round(100.0 - data["winrate"], 1), enemy))
-    if advantages:
-        score += sum(adv - 50.0 for adv, _ in advantages) * 0.8
-        best = max(advantages)
-        worst = min(advantages)
-        if best[0] >= 51.5:
-            reasons.append(f"{best[0]}% vs {best[1]}")
-        if worst[0] <= 48 and worst != best:
-            reasons.append(f"flojo vs {worst[1]} ({worst[0]}%)")
+    # Tu rival de línea: el winrate del matchup (acercado al del campeón si hay pocas partidas) frente al suyo
+    lane_wr = None
+    if matchup and matchup.get("games", 0) >= MIN_MATCHUP_GAMES:
+        wr, opponent = round(matchup["winrate"], 1), matchup["opponent"]
+        lane_wr = shrink_winrate(wr, matchup["games"], base)
+        parts["matchup"] = (lane_wr - base) * LANE_MATCHUP_WEIGHT
+        reasons.append(f"{wr}% vs {opponent}" if wr >= 50 else f"flojo vs {opponent} ({wr}%)")
+
+    # A ciegas: lo que pierdes si el rival te elige un counter
+    if blind:
+        parts["blind"] = blind["risk"] * BLIND_WEIGHT
+        if blind.get("estimated"):
+            pass   # aún sin su página de counters: se le supone un riesgo típico, sin motivo visible
+        elif blind["risk"] >= SAFE_BLIND_RISK:
+            if blind.get("games", SAFE_MIN_GAMES) >= SAFE_MIN_GAMES:
+                reasons.append("seguro a ciegas")
+        elif blind.get("counters"):
+            worst = blind["counters"][0]
+            reasons.append(f"fácil de counterear ({worst['champion']} {worst['winrate']}%)")
 
     damage = dd.damage_type(name)
+    team = 0.0
     if needs.get("ap") and damage == "ap":
-        score += 1.5
+        team += 1.5
         reasons.append("tu equipo no tiene daño AP")
     if needs.get("ad") and damage == "ad":
-        score += 1.5
+        team += 1.5
         reasons.append("tu equipo no tiene daño AD")
     if needs.get("tank") and damage == "tank":
-        score += 1.5
+        team += 1.5
         reasons.append("le falta frontline a tu equipo")
+    if team:
+        parts["team"] = team
 
+    you = 0.0
     if use_mastery and mastery_points:
-        score += min(4.0, math.log10(mastery_points / 1000.0 + 1.0) * 1.6)
+        you += min(4.0, math.log10(mastery_points / 1000.0 + 1.0) * 1.6)
         reasons.insert(0, f"{mastery_points // 1000}k de maestría")
 
     # Tu winrate real reciente con el campeón (cuenta más que la maestría cuando hay partidas suficientes)
     if history and history.get("games", 0) >= HISTORY_MIN_GAMES:
         games, wr = history["games"], round(100.0 * history["wins"] / history["games"])
-        score += max(-3.0, min(3.0, (wr - 50) * 0.15))
+        you += max(-3.0, min(3.0, (wr - 50) * 0.15))
         if wr >= 55:
             reasons.insert(0, f"{wr}% en tus últimas {games}")
         elif wr <= 45:
             reasons.insert(0, f"solo {wr}% en tus últimas {games}")
         else:
             reasons.append(f"{wr}% en tus últimas {games}")
+    if you:
+        parts["you"] = you * role_fit
 
     return {
         "champion": name,
         "slug": "".join(ch for ch in name.lower() if ch.isalnum()),
-        "score": round(score, 2),
+        "score": round(sum(parts.values()), 2),
         "winrate": winrate,
         "tier": meta.get("tier") if meta else None,
         "reasons": reasons,
         "history": history if history and history.get("games") else None,
+        "breakdown": {k: round(v, 1) for k, v in parts.items() if abs(v) >= 0.05},
+        "lane_wr": round(lane_wr, 1) if lane_wr is not None else None,
+        "blind_risk": blind["risk"] if blind and not blind.get("estimated") else None,
     }
+
+
+def find_lane_opponent(enemy_names: List[str], role: str,
+                       lane_pickrate: Callable[[str, str], float]) -> Optional[Dict[str, Any]]:
+    """
+    Tu rival de línea entre los rivales ya elegidos. En la selección el cliente no da sus posiciones:
+    se deducen por pickrate (como en el veredicto del draft), así que siempre es "probable".
+    """
+    team = [{"champion_name": name} for name in enemy_names if name]
+    if not team or not role:
+        return None
+    infer_team_positions(team, lane_pickrate, key="position")
+    rival = next((p for p in team if p.get("position") == role), None)
+    if not rival or lane_pickrate(rival["champion_name"], role) < MIN_LANE_PICKRATE:
+        return None   # nadie del equipo rival se juega de verdad en tu línea: aún no eligió
+    return {"champion": rival["champion_name"], "inferred": True}
 
 
 def summarize_history(matches_data: Any, champion_name: Callable[[int], Optional[str]]) -> Dict[str, Dict[str, int]]:
@@ -233,6 +330,45 @@ def score_ban(name: str, meta: Optional[Dict[str, Any]], pool_matchups: Dict[str
             "reasons": reasons}
 
 
+def global_bans(overall: Dict[str, Any], lane_tiers: Dict[str, Dict[str, Any]],
+                skip: Callable[[str], bool]) -> Dict[str, List[Dict[str, Any]]]:
+    """
+    Baneos fuera de tu línea: los más baneados en general y los de winrate absurdo en alguna línea
+    (muy por encima de la media y con pickrate suficiente). skip(nombre) descarta lo no baneable.
+    """
+    def entry(c: Dict[str, Any], lane: Optional[str], reasons: List[str]) -> Dict[str, Any]:
+        name = c["name"]
+        return {"champion": name, "slug": "".join(ch for ch in name.lower() if ch.isalnum()),
+                "tier": c.get("tier"), "winrate": c.get("winrate"), "banrate": c.get("banrate"),
+                "lane_name": ROLE_NAMES.get(lane or "", ""), "reasons": reasons}
+
+    banned = []
+    for c in sorted(overall.get("champions", []), key=lambda c: -(c.get("banrate") or 0)):
+        if len(banned) >= GLOBAL_BAN_SIZE or (c.get("banrate") or 0) < MOST_BANNED_MIN:
+            break
+        if not skip(c["name"]):
+            banned.append(entry(c, c.get("lane"), [f"{c['banrate']}% de baneo", f"{c.get('winrate')}% WR"]))
+
+    shown = {b["champion"] for b in banned}
+    best: Dict[str, tuple] = {}   # campeón -> (ventaja sobre la media, datos, línea)
+    for lane, tier in lane_tiers.items():
+        average = tier.get("average_winrate") or 50.0
+        for c in tier.get("champions", []):
+            if (c.get("pickrate") or 0) < OP_MIN_PICKRATE or c.get("winrate") is None:
+                continue
+            edge = c["winrate"] - average
+            if edge >= OP_WINRATE_MARGIN and edge > best.get(c["name"], (-99,))[0]:
+                best[c["name"]] = (edge, c, lane)
+    op = []
+    for name, (edge, c, lane) in sorted(best.items(), key=lambda kv: -kv[1][0]):
+        if len(op) >= GLOBAL_BAN_SIZE:
+            break
+        if name not in shown and not skip(name):
+            op.append(entry(c, lane, [f"{c['winrate']}% WR en {ROLE_NAMES.get(lane, lane)} (+{edge:.1f} sobre la media)",
+                                      f"{c.get('pickrate')}% de pick"]))
+    return {"most_banned": banned, "op": op}
+
+
 # ------------------------------------------------------------------------------ asesor
 
 class PickAdvisor:
@@ -240,6 +376,10 @@ class PickAdvisor:
         self.lcu = lcu
         self.lolalytics = lolalytics
         self._history_cache = None   # (momento, datos)
+        self._failed: Dict[Tuple[str, Optional[str]], float] = {}
+        self._prefetching = set()
+        self._prefetch_lock = threading.Lock()
+        self._prefetch_pool = ThreadPoolExecutor(max_workers=PREFETCH_WORKERS, thread_name_prefix="lolalytics")
 
     def _history(self) -> Dict[str, Dict[str, int]]:
         """Tu winrate reciente por campeón (historial del cliente, sin API key); se reutiliza unos minutos."""
@@ -273,11 +413,7 @@ class PickAdvisor:
         mains = [m for m in mains if m in meta_by_name][:BAN_POOL_MAINS] or [m for m in mains if m][:BAN_POOL_MAINS]
 
         def fetch(main):
-            try:
-                return main, self.lolalytics.get_champion_counters(main, role).get("matchups") or {}
-            except Exception as e:
-                log.warning("Sin counters de %s para los baneos: %s", main, e)
-                return main, {}
+            return main, self._counters(main, role)
         pool_matchups = {}
         if mains:
             with ThreadPoolExecutor(max_workers=3) as pool:
@@ -296,6 +432,26 @@ class PickAdvisor:
         bans.sort(key=lambda b: b["score"], reverse=True)
         return bans[:BAN_LIST_SIZE]
 
+    def _global_bans(self, allowed: Callable[[int], bool], hovers: Dict[int, Any],
+                     exclude: set) -> Dict[str, List[Dict[str, Any]]]:
+        """Más baneados y winrate absurdo en todas las líneas (tier lists de Lolalytics, cacheadas)."""
+        dd = get_ddragon()
+
+        def skip(name: str) -> bool:
+            cid = dd.champion_id(name)
+            return name in exclude or not cid or not allowed(cid) or cid in hovers
+
+        def fetch(lane):
+            try:
+                return lane, self.lolalytics.get_tierlist(lane)
+            except Exception as e:
+                log.warning("Sin tier list de %s para los baneos: %s", lane, e)
+                return lane, {}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            tiers = dict(pool.map(fetch, ("all",) + ALL_LANES))
+        overall = tiers.pop("all", {}) or {}
+        return global_bans(overall, {l: t for l, t in tiers.items() if t}, skip)
+
     def _pickable_ids(self) -> Optional[set]:
         ids = self.lcu.request("GET", "/lol-champ-select/v1/pickable-champion-ids")
         return set(ids) if isinstance(ids, list) and ids else None
@@ -304,18 +460,84 @@ class PickAdvisor:
         data = self.lcu.request("GET", "/lol-champion-mastery/v1/local-player/champion-mastery") or []
         return {m["championId"]: m.get("championPoints", 0) for m in data if isinstance(m, dict) and m.get("championId")}
 
-    def _enemy_matchups(self, enemy_names: List[str]) -> Dict[str, Dict[str, Any]]:
-        """Counters de cada rival ya elegido (en paralelo; Lolalytics los cachea 6 h)."""
-        def fetch(enemy):
-            try:
-                return enemy, self.lolalytics.get_champion_counters(enemy, None).get("matchups") or {}
-            except Exception as e:
-                log.warning("Sin datos de counters de %s: %s", enemy, e)
-                return enemy, {}
-        if not enemy_names:
+    def _counters(self, champion: str, lane: Optional[str]) -> Dict[str, Dict[str, Any]]:
+        """
+        Matchups de un campeón en una línea (Lolalytics, cacheado): rival -> {"winrate" del campeón, "games"}.
+        {} si no hay datos; un fallo no se reintenta en unos minutos (el asesor se consulta cada pocos segundos).
+        """
+        key = (champion, lane)
+        if time.time() - self._failed.get(key, 0) < FAILED_FETCH_TTL:
             return {}
+        try:
+            return self.lolalytics.get_champion_counters(champion, lane).get("matchups") or {}
+        except Exception as e:
+            self._failed[key] = time.time()
+            log.warning("Sin counters de %s (%s): %s", champion, lane or "general", e)
+            return {}
+
+    def _counters_async(self, champion: str, lane: Optional[str]) -> Optional[Dict[str, Dict[str, Any]]]:
+        """
+        Como _counters, pero sin esperar a Lolalytics: lo que ya está en caché, o None mientras se descarga
+        en segundo plano. El asesor se consulta cada pocos segundos, así que los datos aparecen enseguida
+        sin bloquear la tarjeta (y sin ráfagas de descargas, que Lolalytics frena).
+        """
+        peek = getattr(self.lolalytics, "cached_champion_counters", None)
+        if peek is None:
+            return self._counters(champion, lane)   # cliente sin caché consultable: descarga directa
+        cached = peek(champion, lane)
+        if cached is not None:
+            return cached.get("matchups") or {}
+        key = (champion, lane)
+        if time.time() - self._failed.get(key, 0) < FAILED_FETCH_TTL:
+            return {}
+        with self._prefetch_lock:
+            if key not in self._prefetching:
+                self._prefetching.add(key)
+                self._prefetch_pool.submit(self._prefetch, champion, lane)
+        return None
+
+    def _prefetch(self, champion: str, lane: Optional[str]) -> None:
+        try:
+            self._counters(champion, lane)
+        finally:
+            with self._prefetch_lock:
+                self._prefetching.discard((champion, lane))
+
+    def _lane_pickrates(self, role: str, role_tier: Dict[str, Any]) -> Callable[[str, str], float]:
+        """lane_pickrate(campeón, línea): % de pick en cada línea (para deducir dónde juega cada rival)."""
+        def fetch(lane):
+            if lane == role:
+                return lane, role_tier
+            try:
+                return lane, self.lolalytics.get_tierlist(lane)
+            except Exception as e:
+                log.warning("Sin tier list de %s para deducir posiciones: %s", lane, e)
+                return lane, {}
         with ThreadPoolExecutor(max_workers=5) as pool:
-            return dict(pool.map(fetch, enemy_names))
+            tiers = dict(pool.map(fetch, ALL_LANES))
+        rates = {lane: {c["name"]: c.get("pickrate") or 0.0 for c in (t or {}).get("champions", [])}
+                 for lane, t in tiers.items()}
+        return lambda champion, lane: rates.get(lane, {}).get(champion, 0.0)
+
+    def _blind_risks(self, names: List[str], role: str, meta_by_name: Dict[str, Any],
+                     common: set) -> Tuple[Dict[str, Optional[Dict[str, Any]]], bool]:
+        """
+        Riesgo a ciegas de cada candidato (su página de counters en tu línea) y si faltan páginas
+        que todavía se están descargando.
+        """
+        risks, pending = {}, False
+        for name in names:
+            page = self._counters_async(name, role)
+            if page is None:
+                pending = True
+                continue
+            meta = meta_by_name.get(name) or {}
+            base = meta.get("winrate")
+            if base is None:   # sin datos en el tier list: su winrate medio en los matchups de la página
+                games = sum(d.get("games", 0) for d in page.values())
+                base = sum(d["winrate"] * d.get("games", 0) for d in page.values()) / games if games else 50.0
+            risks[name] = blind_risk(page, base, common - {name})
+        return risks, pending
 
     def analyze(self, session: Dict[str, Any]) -> Dict[str, Any]:
         dd = get_ddragon()
@@ -334,33 +556,96 @@ class PickAdvisor:
         tier = self.lolalytics.get_tierlist(role)
         meta_by_name = {c["name"]: c for c in tier.get("champions", [])}
         enemy_names = [dd.champion_name(cid) for cid in state["enemy_ids"] if dd.champion_name(cid)]
-        matchups = self._enemy_matchups(enemy_names)
         ally_ids = [a["champion_id"] for a in state["allies"] if a["champion_id"] and not a["is_me"]]
         needs = team_needs(ally_ids)
+        mastery = self._mastery()
+        history = self._history()
 
-        def decorate(entry: Dict[str, Any], cid: int) -> Dict[str, Any]:
+        # Tu rival de línea (si ya eligió) y su página de counters en TU línea
+        lane_opponent = find_lane_opponent(enemy_names, role, self._lane_pickrates(role, tier))
+        opponent_page = self._counters_async(lane_opponent["champion"], role) if lane_opponent else {}
+        lane_pending = opponent_page is None
+        opponent_page = opponent_page or {}
+
+        def lane_matchup(name: str) -> Optional[Dict[str, Any]]:
+            data = opponent_page.get(name)
+            if not lane_opponent or not data:
+                return None
+            # La página es la del rival: su winrate contra ti; el tuyo es el complemento
+            return {"opponent": lane_opponent["champion"], "winrate": round(100.0 - data["winrate"], 1),
+                    "games": data.get("games", 0)}
+
+        def build(name: str, cid: int, use_mastery: bool, blind: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            entry = score_candidate(name, meta_by_name.get(name), lane_matchup(name), needs,
+                                    mastery.get(cid, 0) if use_mastery else 0, use_mastery,
+                                    history.get(name) if use_mastery else None, blind)
+            entry["mastery"] = mastery.get(cid, 0)
             if cid in hovers:
                 entry["reasons"].append("lo está mirando un aliado")
             return entry
 
-        meta_list = []
+        meta_ids = []
         for c in sorted(tier.get("champions", []), key=lambda c: c.get("rank") or 999)[:META_CANDIDATES]:
             cid = dd.champion_id(c["name"])
             if cid and allowed(cid):
-                meta_list.append(decorate(score_candidate(c["name"], c, matchups, needs), cid))
-
-        mastery = self._mastery()
-        history = self._history()
-        pool_list = []
-        for cid, points in sorted(mastery.items(), key=lambda kv: -kv[1])[:POOL_CANDIDATES]:
+                meta_ids.append((c["name"], cid))
+        pool_ids = []
+        for cid, _ in sorted(mastery.items(), key=lambda kv: -kv[1])[:POOL_CANDIDATES]:
             name = dd.champion_name(cid)
             if name and allowed(cid):
-                pool_list.append(decorate(score_candidate(name, meta_by_name.get(name), matchups, needs, points, True,
-                                                          history.get(name)), cid))
-        bans = self._bans(role, tier, mastery, allowed, hovers) if state["my_ban_pending"] else []
+                pool_ids.append((name, cid))
 
-        meta_list.sort(key=lambda e: e["score"], reverse=True)
-        pool_list.sort(key=lambda e: e["score"], reverse=True)
+        def ranked(ids, use_mastery, blind_for=lambda name: None):
+            entries = [build(name, cid, use_mastery, blind_for(name)) for name, cid in ids]
+            return sorted(entries, key=lambda e: e["score"], reverse=True)
+
+        meta_list, pool_list = ranked(meta_ids, False), ranked(pool_ids, True)
+
+        if lane_opponent:
+            # Counters de tu rival: los que mejor le ganan en tu línea (y puedes elegir)
+            lane_mode, lane_list = "counter", []
+            for name, data in opponent_page.items():
+                cid = dd.champion_id(name)
+                if data.get("games", 0) >= COUNTER_MIN_GAMES and cid and allowed(cid):
+                    lane_list.append(build(name, cid, cid in mastery))
+            lane_list.sort(key=lambda e: e["lane_wr"] or 0, reverse=True)
+        else:
+            # A ciegas: lo que te puede counterear el rival que aún no eligió, para los mejores candidatos
+            lane_mode = "blind"
+            taken_names = {dd.champion_name(cid) for cid in taken}
+            common = {c["name"] for c in tier.get("champions", [])
+                      if (c.get("pickrate") or 0) >= COMMON_PICKRATE and c["name"] not in taken_names}
+            names = list(dict.fromkeys([e["champion"] for e in meta_list[:BLIND_META_CANDIDATES]] +
+                                       [e["champion"] for e in pool_list[:BLIND_POOL_CANDIDATES]]))
+            risks, lane_pending = self._blind_risks(names, role, meta_by_name, common)
+            # Los que aún no tienen datos (o quedan fuera de los mejores) cargan con un riesgo típico:
+            # así no salen favorecidos solo por faltar su página
+            known = sorted(r["risk"] for r in risks.values() if r)
+            typical = known[len(known) // 2] if known else None
+
+            def blind_for(name: str) -> Optional[Dict[str, Any]]:
+                if risks.get(name):
+                    return risks[name]
+                return {"risk": typical, "counters": [], "estimated": True} if typical is not None else None
+            meta_list, pool_list = ranked(meta_ids, False, blind_for), ranked(pool_ids, True, blind_for)
+            by_name = {e["champion"]: e for e in meta_list}
+            by_name.update({e["champion"]: e for e in pool_list})   # la del pool trae tu experiencia
+            lane_list = [by_name[n] for n in names if risks.get(n) and n in by_name]
+            # Fuerza en el meta corregida por lo counteable que es
+            lane_list.sort(key=lambda e: e["breakdown"].get("meta", 0.0) + e["blind_risk"], reverse=True)
+
+        # La mejor opción de las tres listas (con tu experiencia si el campeón es de tu pool)
+        best = None
+        for entry in meta_list[:LIST_SIZE] + lane_list[:LIST_SIZE] + pool_list[:LIST_SIZE]:
+            if best is None or entry["score"] > best["score"]:
+                best = entry
+
+        bans = self._bans(role, tier, mastery, allowed, hovers) if state["my_ban_pending"] else []
+        if state["my_ban_pending"]:
+            ban_global = self._global_bans(allowed, hovers, {b["champion"] for b in bans})
+        else:
+            ban_global = {"most_banned": [], "op": []}
+
         return {
             **state,
             "status": "ok",
@@ -369,9 +654,16 @@ class PickAdvisor:
             "allies_picked": [dd.champion_name(cid) for cid in ally_ids],
             "bans": [dd.champion_name(cid) for cid in state["ban_ids"] if dd.champion_name(cid)],
             "needs": needs,
+            "lane_opponent": lane_opponent,
+            "lane_mode": lane_mode,
+            "lane_pending": lane_pending,   # aún se descargan datos de la tercera columna
             "meta": meta_list[:LIST_SIZE],
+            "lane": lane_list[:LIST_SIZE],
             "pool": pool_list[:LIST_SIZE],
+            "best": best,
             "ban_suggestions": bans,
+            "ban_global": ban_global,
             # Momento de pedir la IA sola: tu turno (con el draft más completo posible), sin haber fijado
-            "auto_ai": state["my_turn"],
+            # (si aún faltan los datos de tu rival de línea, espera unos segundos a que lleguen)
+            "auto_ai": state["my_turn"] and not lane_pending,
         }
