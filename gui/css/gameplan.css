@@ -224,6 +224,71 @@
     font-size: 12px;
 }
 
+/* Inicio, orden de compra y habilidades */
+.gp-build-sub { font-weight: 600; text-transform: none; letter-spacing: 0; color: #fbbf24; margin-left: 4px; }
+.gp-gold { font-size: 10px; font-weight: 700; color: #fbbf24; margin-left: 4px; white-space: nowrap; }
+.gp-base-tag {
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: none;
+    letter-spacing: 0;
+    color: #7dd3fc;
+    border: 1px solid rgba(125, 211, 252, 0.4);
+    border-radius: 4px;
+    padding: 0 4px;
+    margin-left: 4px;
+}
+.gp-start-list { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 4px; }
+.gp-start-item { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #e2e8f0; }
+.gp-start-item .gp-item-img { width: 28px; height: 28px; }
+.gp-order { display: flex; flex-direction: column; gap: 6px; }
+.gp-order-row { display: flex; gap: 8px; align-items: flex-start; font-size: 12px; line-height: 1.45; color: #cbd5e1; }
+.gp-order-row strong { display: block; color: #fff; font-size: 12px; }
+.gp-step {
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+    margin-top: 7px;
+    border-radius: 50%;
+    background: #312e81;
+    color: #c7d2fe;
+    font-size: 11px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.gp-order-row.boots .gp-step { background: transparent; font-size: 14px; }
+.gp-skills { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.gp-skill {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    background: #1e293b;
+    border: 1px solid #4c3d8f;
+    color: #fff;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.gp-skill-sep { color: #64748b; font-weight: 800; }
+.gp-skill-r { font-size: 11px; color: #94a3b8; margin-left: 6px; }
+.gp-skill-reason { font-size: 12px; color: #cbd5e1; margin: 4px 0 2px; line-height: 1.45; }
+/* Cambios de la IA frente a la build habitual de Lolalytics */
+.gp-change {
+    font-size: 10px;
+    font-weight: 700;
+    color: #fbbf24;
+    background: rgba(251, 191, 36, 0.1);
+    border-radius: 4px;
+    padding: 0 5px;
+    margin-left: 4px;
+    white-space: nowrap;
+}
+.gp-change.new { color: #c4b5fd; background: rgba(167, 139, 250, 0.12); }
+.gp-usual { font-size: 11px; color: #94a3b8; margin: 2px 0 4px; }
+
 /* ---- Vista nueva: resumen, línea de tiempo y curva de fuerza ---- */
 .gp-view-switch { display: inline-flex; border: 1px solid #4c3d8f; border-radius: 8px; overflow: hidden; }
 .gp-view-switch button { background: transparent; color: #a5b4fc; border: 0; padding: 6px 10px; font-size: 12px; font-weight: 700; cursor: pointer; }

@@ -19,6 +19,7 @@ from lcu_connector import LCUConnector, EVENT_CHAMP_SELECT, EVENT_GAMEFLOW_PHASE
 from lolalytics import LolalyticsClient
 from pick_advisor import PickAdvisor
 from draft_verdict import analyze_draft, parse_final_draft, verdict_summary
+from live_build import live_alerts, next_purchase, parse_game
 from postgame_service import PostGameService
 from profile_service import ProfileService
 from roles import normalize_lane
@@ -556,6 +557,76 @@ class AppAPI:
                                "estrategia (una sola consulta por partida). Pulsa «Generar ahora» si no quieres esperar."}
         return None
 
+    def get_live_build(self) -> Dict[str, Any]:
+        """
+        Build en vivo durante la partida (sin IA): la próxima compra del orden de la build, qué objetos del orden
+        ya tienes y avisos para adelantar un situacional. Usa la build de la IA de esta partida o, si no hay,
+        la más jugada en Lolalytics. Fuera de una partida en curso devuelve "idle".
+        """
+        if self._showing_last_game:
+            return {"status": "idle"}
+        try:
+            game = parse_game(self._scout.live_game_data())
+            if not game:
+                return {"status": "idle"}
+            dd = get_ddragon()
+            me = game["me"]
+            items = (self._plan_for_current_game() or {}).get("items") or {}
+            order = [i["id"] for i in items.get("core") or []]
+            if items.get("boots"):
+                at = items.get("boots_after")
+                order.insert(len(order) if at is None else min(at, len(order)), items["boots"]["id"])
+            candidates = [i["id"] for i in items.get("situational") or []]
+            source = "ia" if order else None
+            base = self._live_base_build(me["champion"])
+            if base:
+                ids = lambda names: [i for i in (dd.item_id_by_name(n) for n in names or []) if i]
+                if not order:
+                    order, source = ids(base.get("core")), "lolalytics"
+                candidates += ids(base.get("situational"))
+            purchase = next_purchase(order, me["items"], game["gold"])
+            alerts = live_alerts(game, candidates, dd.damage_type(me["champion_id"]))
+        except Exception:
+            log.exception("Error calculando la build en vivo")
+            return {"status": "idle"}
+
+        def view(item_id: Optional[int]) -> Optional[Dict[str, Any]]:
+            if not item_id:
+                return None
+            return {"id": item_id, "name": dd.item_name(item_id), "icon": dd.item_icon_url(item_id),
+                    "gold": dd.item_gold(item_id)}
+        return {
+            "status": "ok", "source": source, "champion": me["champion"], "gold": game["gold"],
+            "game_time": game["game_time"],
+            "next": {**purchase, "target": view(purchase.get("target")),
+                     "buy": [view(i) for i in purchase.get("buy") or []],
+                     "progress": [{**p, **(view(p["id"]) or {})} for p in purchase["progress"]]},
+            "alerts": [{**a, "item": view(a.get("item"))} for a in alerts],
+        }
+
+    def _plan_for_current_game(self) -> Optional[Dict[str, Any]]:
+        """La estrategia (con su build) de la partida en curso; nunca la de una partida anterior."""
+        scout = self._last_scout or {}
+        snapshot = self._game_snapshot.load()
+        if snapshot and scout.get("status") == "in_game" \
+                and self._same_game(snapshot["data"].get("game_key"), self._game_key(scout)):
+            return snapshot["data"].get("game_plan")
+        return None
+
+    def _live_base_build(self, champion: str) -> Optional[Dict[str, Any]]:
+        """Core y situacionales más jugados de tu campeón en tu rol (Lolalytics, cacheado)."""
+        scout = self._last_scout or {}
+        me = next((p for p in scout.get("allies") or [] if p.get("is_me")), {})
+        role = me.get("assigned_position") or me.get("position") or None
+        try:
+            build = self._lolalytics.get_champion_build(champion, lane=role)
+        except Exception as e:
+            log.warning("Sin build de Lolalytics para la build en vivo de %s: %s", champion, e)
+            return None
+        items = (build.get("most_popular") or {}).get("items") or {}
+        names = lambda key: [i.get("name") for i in items.get(key) or [] if i.get("name")]
+        return {"core": names("core"), "situational": names("situational")}
+
     def _current_plan(self) -> Optional[Dict[str, Any]]:
         """Última estrategia mostrada: la de la partida actual o, si terminó, la guardada."""
         if self._showing_last_game:
@@ -590,7 +661,7 @@ class AppAPI:
                 else "No se pudieron aplicar las runas: ¿está abierto el cliente de LoL?"}
 
     def inject_ai_item_set(self) -> Dict[str, Any]:
-        """Inyecta en la tienda del juego la build que recomendó la IA (botas, core y situacionales)."""
+        """Inyecta en la tienda del juego la build que recomendó la IA (inicio, orden de compra y situacionales)."""
         plan = self._current_plan()
         items = (plan or {}).get("items")
         scout = self._last_scout or {}
@@ -600,12 +671,22 @@ class AppAPI:
 
         champ = me["champion_name"]
         enemies = ", ".join(e.get("champion_name") for e in scout.get("enemies") or [] if e.get("champion_name"))
-        entry = lambda item: {"id": str(item["id"]), "count": 1}
+        entry = lambda item: {"id": str(item["id"]), "count": int(item.get("count") or 1)}
         blocks = []
-        if items.get("boots"):
-            blocks.append({"type": f"Botas (IA): {items['boots'].get('reason', '')}"[:120], "items": [entry(items["boots"])]})
-        if items.get("core"):
-            blocks.append({"type": "Core (IA)", "items": [entry(i) for i in items["core"]]})
+        skills = (items.get("skills") or {}).get("order")
+        if items.get("starting"):
+            title = "Inicio (IA)" + (f" · Habilidades {skills}" if skills else "")
+            blocks.append({"type": title[:120], "items": [entry(i) for i in items["starting"]]})
+        order = list(items.get("core") or [])
+        boots = items.get("boots")
+        if boots and items.get("boots_after") is None:
+            # Builds guardadas con versiones anteriores: las botas van en su propio bloque
+            blocks.append({"type": f"Botas (IA): {boots.get('reason', '')}"[:120], "items": [entry(boots)]})
+        elif boots:
+            order.insert(min(items["boots_after"], len(order)), boots)
+        if order:
+            ordered = items.get("boots_after") is not None
+            blocks.append({"type": "Orden de compra (IA)" if ordered else "Core (IA)", "items": [entry(i) for i in order]})
         if items.get("situational"):
             blocks.append({"type": f"Situacionales vs {enemies}"[:120], "items": [entry(i) for i in items["situational"]]})
         title_prefix = f"IA - {champ}"

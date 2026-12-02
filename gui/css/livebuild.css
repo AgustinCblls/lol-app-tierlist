@@ -1,0 +1,51 @@
+/* Build en vivo durante la partida */
+.lb-card { border-color: #b91c1c; background: linear-gradient(145deg, #1f0d12, #0f172a); }
+
+.lb-next { display: flex; gap: 12px; align-items: center; margin: 4px 0 10px; }
+.lb-done { color: #94a3b8; font-size: 13px; }
+.lb-icon { border-radius: 6px; border: 1px solid #334155; vertical-align: middle; flex-shrink: 0; }
+.lb-icon.lg { width: 48px; height: 48px; }
+.lb-icon.sm { width: 22px; height: 22px; margin-right: 4px; }
+.lb-icon.xs { width: 28px; height: 28px; }
+.lb-label { font-size: 11px; font-weight: 800; color: #fca5a5; text-transform: uppercase; letter-spacing: 0.5px; }
+.lb-target { font-size: 16px; font-weight: 800; color: #fff; }
+.lb-target .lb-muted { margin-left: 6px; }
+.lb-buy { font-size: 13px; color: #e2e8f0; margin-top: 3px; display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.lb-buy.ready { color: #4ade80; font-weight: 700; }
+.lb-buy-item { display: inline-flex; align-items: center; font-weight: 700; }
+.lb-plus { color: #64748b; font-weight: 800; margin: 0 2px; }
+.lb-muted { color: #94a3b8; font-weight: 400; font-size: 12px; }
+
+.lb-progress { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-bottom: 10px; }
+.lb-step { position: relative; display: inline-flex; opacity: 0.5; }
+.lb-step.done, .lb-step.current { opacity: 1; }
+.lb-step.current .lb-icon { border-color: #f87171; box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.35); }
+.lb-check {
+    position: absolute;
+    right: -4px;
+    bottom: -4px;
+    font-size: 11px;
+    font-weight: 800;
+    color: #4ade80;
+    background: #0f172a;
+    border-radius: 50%;
+    padding: 0 2px;
+}
+.lb-arrow { color: #64748b; font-weight: 800; }
+
+.lb-alerts { display: flex; flex-direction: column; gap: 6px; }
+.lb-alert {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 13px;
+    color: #e2e8f0;
+    background: rgba(127, 29, 29, 0.18);
+    border: 1px solid rgba(248, 113, 113, 0.3);
+    border-radius: 8px;
+    padding: 6px 10px;
+}
+.lb-alert-text { flex: 1; min-width: 200px; }
+.lb-suggest { display: inline-flex; align-items: center; gap: 4px; font-weight: 700; color: #fde68a; }
+.lb-foot { font-size: 11px; color: #64748b; margin-top: 10px; }

@@ -162,15 +162,64 @@ function gamePlanPowerChart(power) {
 }
 
 // Build recomendada por la IA según los rivales (objetos ya validados contra Data Dragon)
+function gamePlanGold(gold) {
+    return gold ? `<span class="gp-gold">${Number(gold).toLocaleString('es-ES')} de oro</span>` : '';
+}
+
+// Build de la IA: inicio, orden de compra (botas incluidas), habilidades y situacionales.
+// Las builds guardadas con versiones anteriores no traen inicio, orden ni habilidades: se muestra lo que haya.
 function gamePlanBuildHtml(build) {
     if (!build) return '';
     const icon = (item) => `<img class="gp-item-img" src="${escapeHtml(item.icon)}" alt="" title="${escapeHtml(item.name)}" onerror="this.style.display='none'">`;
+    const baseTag = (on) => on ? '<span class="gp-base-tag" title="La IA no dio uno válido: es el más jugado según Lolalytics">Lolalytics</span>' : '';
+    // Qué cambió la IA frente a la build habitual de Lolalytics
+    const changeTag = (item) => {
+        const c = item.change;
+        if (!c) return '';
+        const text = { instead: `🔁 en vez de ${c.of || ''}`, earlier: '⬆️ antes de lo habitual',
+                       later: '⬇️ más tarde de lo habitual', new: '✨ fuera de lo habitual' }[c.kind];
+        return text ? `<span class="gp-change ${c.kind}" title="Cambio de la IA frente a la build más jugada en Lolalytics">${escapeHtml(text)}</span>` : '';
+    };
+    const usualLine = (text) => text ? `<div class="gp-usual">Habitual en Lolalytics: ${escapeHtml(text)}</div>` : '';
     const withReason = (item) => `
         <div class="gp-build-row">
             ${icon(item)}
-            <div><strong>${escapeHtml(item.name)}</strong><span>${escapeHtml(item.reason || '')}</span></div>
+            <div><strong>${escapeHtml(item.name)} ${gamePlanGold(item.gold)}</strong><span>${escapeHtml(item.reason || '')}</span></div>
         </div>`;
-    const core = (build.core || []).map(item => `<div class="gp-core-item">${icon(item)}<span>${escapeHtml(item.name)}</span></div>`).join('');
+
+    // Inicio: objetos con su cantidad y el oro que usan (de 500)
+    const starting = build.starting || [];
+    const startGold = starting.reduce((sum, i) => sum + (i.gold || 0) * (i.count || 1), 0);
+    const startHtml = starting.length ? `
+        <div class="gp-build-label">Inicio ${startGold ? `<span class="gp-build-sub">${startGold} de 500 de oro</span>` : ''} ${baseTag(build.starting_from_base)}</div>
+        <div class="gp-start-list">${starting.map(i => `
+            <div class="gp-start-item" title="${escapeHtml(i.name)}">${icon(i)}<span>${(i.count || 1) > 1 ? `${i.count}× ` : ''}${escapeHtml(i.name)}</span></div>`).join('')}
+        </div>
+        ${usualLine(build.starting_usual)}` : '';
+
+    // Orden de compra: el core numerado y las botas en el lugar en que se compran
+    const steps = (build.core || []).map((item, index) => ({ item, label: String(index + 1) }));
+    if (build.boots) {
+        const at = build.boots_after == null ? steps.length : Math.min(build.boots_after, steps.length);
+        steps.splice(at, 0, { item: build.boots, label: '👢', boots: true });
+    }
+    const orderHtml = steps.map(s => `
+        <div class="gp-order-row ${s.boots ? 'boots' : ''}">
+            <span class="gp-step">${s.label}</span>
+            ${icon(s.item)}
+            <div><strong>${escapeHtml(s.item.name)} ${gamePlanGold(s.item.gold)} ${baseTag(s.item.from_base)} ${changeTag(s.item)}</strong>
+                ${s.item.reason ? `<span>${escapeHtml(s.item.reason)}</span>` : ''}</div>
+        </div>`).join('');
+
+    // Habilidades: prioridad para subirlas (la R siempre que se pueda)
+    const skills = build.skills;
+    const skillsHtml = skills ? `
+        <div class="gp-build-label">Habilidades ${baseTag(skills.from_base)}</div>
+        <div class="gp-skills">${skills.order.split('>').map(k => `<span class="gp-skill">${escapeHtml(k.trim())}</span>`).join('<span class="gp-skill-sep">›</span>')}
+            <span class="gp-skill-r">R siempre que puedas</span></div>
+        ${skills.reason ? `<div class="gp-skill-reason">${escapeHtml(skills.reason)}</div>` : ''}
+        ${usualLine(skills.usual)}` : '';
+
     return `
         <div class="gp-build">
             <div class="gp-build-header">
@@ -179,11 +228,12 @@ function gamePlanBuildHtml(build) {
             </div>
             <div class="gp-build-grid">
                 <div>
-                    <div class="gp-build-label">Core</div>
-                    <div class="gp-core-list">${core || '<span class="gp-status">—</span>'}</div>
-                    ${build.boots ? `<div class="gp-build-label">Botas</div>${withReason(build.boots)}` : ''}
+                    ${startHtml}
+                    <div class="gp-build-label">Orden de compra</div>
+                    <div class="gp-order">${orderHtml || '<span class="gp-status">—</span>'}</div>
                 </div>
                 <div>
+                    ${skillsHtml}
                     <div class="gp-build-label">Situacionales</div>
                     ${(build.situational || []).map(withReason).join('') || '<span class="gp-status">—</span>'}
                 </div>

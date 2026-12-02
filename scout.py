@@ -123,6 +123,17 @@ class ScoutService:
         except requests.RequestException:
             return False
 
+    def live_game_data(self, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
+        """
+        Todos los datos de la partida en curso según el propio juego (/liveclientdata/allgamedata): tu oro,
+        y los objetos y el KDA de cada jugador, lo mismo que se ve con Tab. None si no hay partida.
+        """
+        try:
+            res = self._live_session.get(f"{LIVE_CLIENT_URL}/allgamedata", timeout=timeout)
+            return res.json() if res.status_code == 200 else None
+        except (requests.RequestException, ValueError):
+            return None
+
     def resolve_summoner_puuid(self, name_or_riot_id: str) -> Optional[str]:
         """
         PUUID de un jugador a partir de su Riot ID (GameName#TAG): con la Riot API si hay key y,

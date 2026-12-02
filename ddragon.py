@@ -21,6 +21,7 @@ DDRAGON_URL = "https://ddragon.leagueoflegends.com"
 CDRAGON_PERKS_URL = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/perks.json"
 CDRAGON_ASSETS_URL = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/"
 FALLBACK_VERSION = "14.21.1"
+STARTING_GOLD = 500   # oro con el que empieza cada jugador en la Grieta del Invocador
 
 # Campeones cuyas puntuaciones de Data Dragon (info.attack / info.magic) dan una clase de daño incorrecta
 DAMAGE_TYPE_OVERRIDES = {"Belveth": "ad", "Gwen": "ap", "Qiyana": "ad"}
@@ -109,8 +110,9 @@ class DataDragon:
         with self._refresh_lock:
             try:
                 latest = requests.get(f"{DDRAGON_URL}/api/versions.json", timeout=5).json()[0]
-                # Las cachés antiguas no traen objetos (o no los clasifican): se vuelve a descargar el parche
-                items_ok = self._data["items"] and "complete" in next(iter(self._data["items"].values()))
+                # Las cachés antiguas no traen objetos (o no los clasifican, o no traen precios ni recetas):
+                # se vuelve a descargar el parche
+                items_ok = self._data["items"] and "recipe" in next(iter(self._data["items"].values()))
                 runes_ok = self._data["runes"] and "slot" in next(iter(self._data["runes"].values()))
                 if latest == self._data["version"] and items_ok and runes_ok:
                     return True
@@ -148,19 +150,37 @@ class DataDragon:
 
     @staticmethod
     def _item_entry(item: Dict[str, Any]) -> Dict[str, Any]:
-        """Datos de un objeto de item.json: nombre, disponibilidad y si es un objeto final o unas botas."""
+        """
+        Datos de un objeto de item.json: nombre, disponibilidad, precio total, si es un objeto final o unas
+        botas y si sirve para empezar la partida (cabe en el oro inicial).
+        """
         tags = item.get("tags", [])
         gold = item.get("gold", {})
+        total = int(gold.get("total", 0) or 0)
         purchasable = bool(gold.get("purchasable", False)) and item.get("inStore", True) is not False
         is_boots = "Boots" in tags and bool(item.get("from"))  # botas mejoradas (no las básicas)
-        is_final = (not item.get("into") and gold.get("total", 0) >= 1000
-                    and not item.get("requiredChampion") and "Consumable" not in tags and "Trinket" not in tags)
+        # Final: no se mejora en nada más. Caros, o con receta (las mejoras del objeto de support cuestan 400)
+        is_final = (not item.get("into") and (total >= 1000 or bool(item.get("from")))
+                    and not item.get("requiredChampion") and not item.get("requiredAlly")
+                    and "Consumable" not in tags and "Trinket" not in tags)
+        # Inicio: lo que se compra con el oro inicial (Doran's, objeto de support, mascota de jungla, pociones...).
+        # Sin trinkets (son gratis), sin elixires (cuestan 500 pero no se pueden comprar a nivel 1) y sin nada con
+        # receta (las mejoras del objeto de support se consiguen con su misión)
+        is_starter = (purchasable and 0 < total <= STARTING_GOLD and "Trinket" not in tags and not item.get("from")
+                      and not item.get("requiredChampion") and not ("Consumable" in tags and total >= 300))
         return {
             "name": item.get("name", ""),
             "purchasable": purchasable,
             "sr": bool(item.get("maps", {}).get("11", False)),
             "complete": bool(is_final or is_boots),
             "boots": is_boots,
+            "gold": total,
+            "starter": is_starter,
+            # Para la build en vivo: de qué se arma, qué da (Armor, SpellBlock, SpellDamage, LifeSteal...)
+            # y si aplica Heridas (anticuración: "Grievous Wounds" o "40% Wounds" en la descripción)
+            "recipe": [int(c) for c in item.get("from") or [] if str(c).isdigit()],
+            "tags": list(tags),
+            "antiheal": bool(re.search(r"\bWounds\b", item.get("description", ""))),
         }
 
     @staticmethod
@@ -310,6 +330,65 @@ class DataDragon:
             if _normalize(item["name"]) == wanted and item["purchasable"] and item["sr"]:
                 return item_id
         return None
+
+    def starter_items(self) -> List[Dict[str, Any]]:
+        """Objetos que se pueden comprar con el oro inicial en la Grieta (para la IA), con su precio."""
+        by_name: Dict[str, Dict[str, Any]] = {}
+        for item_id in sorted(self._data["items"]):
+            item = self._data["items"][item_id]
+            if item.get("starter") and item["sr"]:
+                by_name.setdefault(item["name"], {"id": item_id, "name": item["name"], "gold": item.get("gold")})
+        return sorted(by_name.values(), key=lambda i: i["name"])
+
+    def item_gold(self, item_id: Any) -> Optional[int]:
+        """Precio total del objeto (None si no se conoce: cachés de Data Dragon sin precios)."""
+        item = self._data["items"].get(_to_int(item_id))
+        return item.get("gold") if item else None
+
+    def item_is_starter(self, item_id: Any) -> Optional[bool]:
+        """Si se puede comprar al empezar la partida (None si la caché no lo sabe)."""
+        item = self._data["items"].get(_to_int(item_id))
+        return item.get("starter") if item else None
+
+    def item_is_boots(self, item_id: Any) -> bool:
+        item = self._data["items"].get(_to_int(item_id))
+        return bool(item and item.get("boots"))
+
+    def item_recipe(self, item_id: Any) -> List[int]:
+        """Componentes con los que se arma el objeto ([] si es básico o no se conoce)."""
+        item = self._data["items"].get(_to_int(item_id))
+        return list(item.get("recipe") or []) if item else []
+
+    def item_tags(self, item_id: Any) -> List[str]:
+        item = self._data["items"].get(_to_int(item_id))
+        return list(item.get("tags") or []) if item else []
+
+    def item_antiheal(self, item_id: Any) -> bool:
+        item = self._data["items"].get(_to_int(item_id))
+        return bool(item and item.get("antiheal"))
+
+    def item_from_quest(self, item_id: Any, _depth: int = 0) -> bool:
+        """
+        True si el objeto no se compra sino que se consigue con una misión: algún componente de su receta
+        no está en la tienda (las mejoras del objeto de support salen de World Atlas cumpliendo su misión).
+        """
+        if _depth > 4:
+            return False
+        for component in self.item_recipe(item_id):
+            entry = self._data["items"].get(component)
+            if entry and (not entry.get("purchasable") or self.item_from_quest(component, _depth + 1)):
+                return True
+        return False
+
+    def antiheal_items(self) -> List[Dict[str, Any]]:
+        """Objetos con anticuración que se pueden comprar en la Grieta (componentes incluidos), con sus etiquetas."""
+        by_name: Dict[str, Dict[str, Any]] = {}
+        for item_id in sorted(self._data["items"]):
+            item = self._data["items"][item_id]
+            if item.get("antiheal") and item["purchasable"] and item["sr"]:
+                by_name.setdefault(item["name"], {"id": item_id, "name": item["name"], "gold": item.get("gold"),
+                                                  "tags": item.get("tags") or []})
+        return list(by_name.values())
 
     def item_icon_url(self, item_id: Any) -> str:
         return f"{DDRAGON_URL}/cdn/{self.version}/img/item/{_to_int(item_id)}.png"

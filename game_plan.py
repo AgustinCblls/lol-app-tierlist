@@ -11,6 +11,7 @@ API key configurada (Claude primero).
 """
 import os
 import json
+import re
 import logging
 import threading
 import time
@@ -23,7 +24,7 @@ from google.genai import types as genai_types
 
 from cache import TTLCache
 from config import get_setting
-from ddragon import get_ddragon
+from ddragon import STARTING_GOLD, get_ddragon
 
 log = logging.getLogger(__name__)
 
@@ -106,15 +107,19 @@ _ITEM_WITH_REASON = {
 PLAN_SCHEMA["properties"]["items"] = {
     "type": "object",
     "properties": {
-        "boots": _ITEM_WITH_REASON,
-        "core": {"type": "array", "items": {"type": "string"}},
+        "starting": {"type": "array", "items": {"type": "string"}},
+        # Orden de compra: los objetos centrales y las botas, en el orden en que se compran
+        "build_order": {"type": "array", "items": _ITEM_WITH_REASON},
         "situational": {"type": "array", "items": _ITEM_WITH_REASON},
+        "skills": {"type": "object", "properties": {"order": {"type": "string"}, "reason": {"type": "string"}},
+                   "required": ["order", "reason"], "additionalProperties": False},
     },
-    "required": ["boots", "core", "situational"],
+    "required": ["starting", "build_order", "situational", "skills"],
     "additionalProperties": False,
 }
 MAX_CORE_ITEMS = 3
 MAX_SITUATIONAL_ITEMS = 4
+MAX_STARTING_ITEMS = 5
 
 SYSTEM_PROMPT = """Eres un coach de League of Legends de nivel alto. Recibes los datos de una partida que está por empezar \
 (campeones, roles, rangos, matchup de línea según Lolalytics y composición de daño) y devuelves un plan de juego \
@@ -134,14 +139,20 @@ cómo jugar alrededor de su jungla.
 dilo en el texto cuando importe. Las posiciones marcadas como "posición deducida" no están confirmadas por el juego: no las des por seguras (por ejemplo, "si Fiora va top..."). No inventes estadísticas que no estén en los datos.
 - "headline" es un resumen de una frase del plan.
 
-Objetos ("items"), adaptados a los campeones rivales:
-- "boots": las botas para esta partida y por qué (por ejemplo, Punteras de acero contra mucho daño físico).
-- "core": 3 objetos centrales. Parte de la build base de Lolalytics que recibes y cambia alguno solo si la \
-composición rival lo justifica.
+Objetos ("items"): la build completa para esta partida, adaptada a los campeones rivales y en orden de compra. \
+Parte de la build base de Lolalytics que recibes y cambia algo solo si la composición rival lo justifica.
+- "starting": los objetos de inicio, del catálogo de inicio y sin pasar de 500 de oro en total. Repite el nombre \
+para comprar dos (por ejemplo dos veces "Health Potion"). Normalmente el de Lolalytics; otro solo con motivo \
+(por ejemplo, Doran's Shield contra un rival de mucho poke).
+- "build_order": 3 objetos centrales y unas botas, EN EL ORDEN EN QUE SE COMPRAN (las botas donde toque: antes, \
+entre o después de los centrales), cada uno con un motivo corto. Adelanta un objeto si la amenaza rival lo pide \
+(por ejemplo, resistencia mágica temprana contra un rival AP que va a dominar la línea).
 - "situational": de 2 a 4 objetos situacionales, cada uno con un motivo corto que nombre al campeón o la amenaza \
 rival concreta (anticuración contra Soraka, resistencia mágica contra un equipo AP, penetración contra tanques...).
-- Los nombres de objetos tienen que ser EXACTAMENTE los del catálogo que recibes (en inglés, tal cual). Los motivos, \
-en español.
+- "skills": "order" es la prioridad para subir habilidades, por ejemplo "Q > E > W" (la R siempre que se pueda); \
+parte de la de Lolalytics. "reason": por qué, en una frase.
+- Los nombres de objetos tienen que ser EXACTAMENTE los de los catálogos que recibes (en inglés, tal cual). Los \
+motivos, en español.
 
 Tipos ("kind") de cada punto: route (ruta de jungla), lane (fase de línea), rival (duelo con el rival directo o el \
 jungla rival), win_condition, teamfight, objectives (dragones, heraldo, barón, visión), alert.
@@ -447,11 +458,16 @@ class GamePlanService:
         base = ctx.get("base_build") or {}
         if base.get("core"):
             parts += ["", f"Build base de Lolalytics para {me['champion']}: inicio {', '.join(base.get('starting') or []) or '-'}; "
-                          f"core {', '.join(base['core'])}"
-                          + (f"; situacionales habituales {', '.join(base['situational'])}" if base.get("situational") else "") + "."]
+                          f"core en orden de compra {', '.join(base['core'])}"
+                          + (f"; situacionales habituales {', '.join(base['situational'])}" if base.get("situational") else "")
+                          + (f"; habilidades {' > '.join(base['skills'])}" if base.get("skills") else "") + "."]
         catalog = ctx.get("item_catalog") or []
         if catalog:
             parts += ["", "Catálogo de objetos disponibles en este parche (usa estos nombres exactos):", "; ".join(catalog)]
+        starters = ctx.get("starter_catalog") or []
+        if starters:
+            parts += ["", "Catálogo de inicio (precio en oro; empiezas con 500):",
+                      "; ".join(f"{i['name']} ({i['gold']})" if i.get("gold") else i["name"] for i in starters)]
         parts += ["", "Dame el plan de partida para TÍ."]
         return "\n".join(parts)
 
@@ -514,52 +530,190 @@ class GamePlanService:
         except Exception as e:
             log.warning("No se pudo obtener la build base de %s: %s", ctx["me"]["champion"], e)
             return None
-        items = (build.get("most_popular") or {}).get("items") or {}
+        popular = build.get("most_popular") or {}
+        items = popular.get("items") or {}
         names = lambda key: [i.get("name") for i in items.get(key) or [] if i.get("name")]
-        return {"starting": names("starting"), "core": names("core"), "situational": names("situational")[:6]}
+        return {"starting": names("starting"), "core": names("core"), "situational": names("situational")[:6],
+                "skills": self.skill_letters((popular.get("skills") or {}).get("priority"))}
 
     @staticmethod
-    def resolve_items(raw: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    def skill_letters(raw: Any) -> Optional[List[str]]:
+        """Prioridad de habilidades como lista ("Q > E > W", "EWQ" -> [...]); None si no son Q, W y E una vez cada una."""
+        letters = list(dict.fromkeys(c for c in str(raw or "").upper() if c in "QWE"))
+        return letters if len(letters) == 3 else None
+
+    @staticmethod
+    def _resolve_item(name: Any, reason: str = "") -> Optional[Dict[str, Any]]:
+        """Objeto real del parche (ID, icono y precio de Data Dragon) a partir del nombre; None si no existe."""
+        dd = get_ddragon()
+        item_id = dd.item_id_by_name(name)
+        if not item_id:
+            if name:
+                log.info("Objeto devuelto por la IA que no existe en el parche: %s", name)
+            return None
+        entry = {"id": item_id, "name": dd.item_name(item_id), "icon": dd.item_icon_url(item_id)}
+        gold = dd.item_gold(item_id)
+        if gold:
+            entry["gold"] = gold
+        if reason:
+            entry["reason"] = reason
+        return entry
+
+    @staticmethod
+    def _resolve_starting(names: Any) -> Optional[List[Dict[str, Any]]]:
         """
-        Convierte los nombres que devolvió la IA en objetos reales del parche (ID e icono de Data Dragon).
-        Los nombres que no existen se descartan: así nunca se muestra un objeto inventado.
+        Objetos de inicio con su cantidad. None si no hay ninguno válido o no caben en el oro inicial
+        (entonces se usa el inicio de Lolalytics).
+        """
+        dd = get_ddragon()
+        counts: Dict[int, int] = {}
+        for raw in names or []:
+            text, count = str(raw or "").strip(), 1
+            match = re.match(r"^(\d+)\s*[x×]\s*(.+)$", text) or re.match(r"^(.+?)\s*[x×]\s*(\d+)$", text)
+            if match:   # "2x Health Potion" / "Health Potion x2"
+                first, second = match.groups()
+                text, count = (second, int(first)) if first.isdigit() else (first, int(second))
+            item_id = dd.item_id_by_name(text)
+            if item_id and dd.item_is_starter(item_id) is not False:   # None: caché sin precios, no se puede saber
+                counts[item_id] = counts.get(item_id, 0) + max(1, min(count, 5))
+        if not counts or sum(counts.values()) > MAX_STARTING_ITEMS:
+            return None
+        if sum((dd.item_gold(i) or 0) * n for i, n in counts.items()) > STARTING_GOLD:
+            return None
+        return [{"id": i, "name": dd.item_name(i), "icon": dd.item_icon_url(i), "count": n,
+                 **({"gold": dd.item_gold(i)} if dd.item_gold(i) else {})} for i, n in counts.items()]
+
+    @classmethod
+    def resolve_items(cls, raw: Optional[Dict[str, Any]],
+                      base: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        """
+        Convierte la build que devolvió la IA en objetos reales del parche (ID, icono y precio de Data Dragon).
+        Los nombres que no existen se descartan: así nunca se muestra un objeto inventado. Si el inicio o las
+        habilidades no son válidos se usan los de Lolalytics (base), marcados con "from_base".
+        Devuelve inicio, core (en orden de compra), botas y "boots_after" (cuántos del core van antes),
+        situacionales y habilidades.
         """
         if not isinstance(raw, dict):
             return None
         dd = get_ddragon()
 
-        def resolve(name: Any, reason: str = "") -> Optional[Dict[str, Any]]:
-            item_id = dd.item_id_by_name(name)
-            if not item_id:
-                if name:
-                    log.info("Objeto devuelto por la IA que no existe en el parche: %s", name)
-                return None
-            entry = {"id": item_id, "name": dd.item_name(item_id), "icon": dd.item_icon_url(item_id)}
-            if reason:
-                entry["reason"] = reason
-            return entry
+        if "build_order" in raw:
+            order = [e if isinstance(e, dict) else {"name": e} for e in raw.get("build_order") or []]
+            legacy_boots = None
+        else:   # respuestas de versiones anteriores: core sin orden ni motivos y las botas aparte
+            order = [{"name": n} for n in raw.get("core") or []]
+            legacy_boots = raw.get("boots") or {}
 
-        boots_raw = raw.get("boots") or {}
-        boots = resolve(boots_raw.get("name"), boots_raw.get("reason", ""))
-        seen = {boots["id"]} if boots else set()
-        core, situational = [], []
-        for name in raw.get("core") or []:
-            item = resolve(name)
-            if item and item["id"] not in seen and len(core) < MAX_CORE_ITEMS:
-                seen.add(item["id"])
+        boots, boots_after, core, seen = None, None, [], set()
+        for entry in order:
+            item = cls._resolve_item(entry.get("name"), entry.get("reason", ""))
+            if not item or item["id"] in seen:
+                continue
+            if dd.item_is_boots(item["id"]):
+                if boots is None:
+                    boots, boots_after = item, len(core)
+                    seen.add(item["id"])
+            elif len(core) < MAX_CORE_ITEMS:
                 core.append(item)
+                seen.add(item["id"])
+        if legacy_boots and boots is None:
+            boots = cls._resolve_item(legacy_boots.get("name"), legacy_boots.get("reason", ""))
+            if boots:
+                seen.add(boots["id"])
+        if boots is None and "build_order" in raw:
+            # Sin botas válidas en la respuesta: las de Lolalytics, en el lugar en que se suelen comprar
+            bought = 0
+            for name in (base or {}).get("core") or []:
+                item = cls._resolve_item(name)
+                if item and dd.item_is_boots(item["id"]):
+                    boots, boots_after = {**item, "from_base": True}, min(bought, len(core))
+                    seen.add(item["id"])
+                    break
+                bought += 1 if item else 0
+
+        situational = []
         for entry in raw.get("situational") or []:
-            item = resolve((entry or {}).get("name"), (entry or {}).get("reason", ""))
+            item = cls._resolve_item((entry or {}).get("name"), (entry or {}).get("reason", ""))
             if item and item["id"] not in seen and len(situational) < MAX_SITUATIONAL_ITEMS:
                 seen.add(item["id"])
                 situational.append(item)
         if not (boots or core or situational):
             return None
-        return {"boots": boots, "core": core, "situational": situational}
+
+        starting = cls._resolve_starting(raw.get("starting"))
+        starting_from_base = False
+        if starting is None and "build_order" in raw:
+            starting = cls._resolve_starting((base or {}).get("starting"))
+            starting_from_base = starting is not None
+
+        skills = None
+        raw_skills = raw.get("skills") if isinstance(raw.get("skills"), dict) else {}
+        letters = cls.skill_letters(raw_skills.get("order"))
+        if letters:
+            skills = {"order": " > ".join(letters), "reason": str(raw_skills.get("reason") or "").strip()}
+        elif "build_order" in raw and (base or {}).get("skills"):
+            skills = {"order": " > ".join(base["skills"]), "reason": "", "from_base": True}
+
+        items = {"starting": starting, "starting_from_base": starting_from_base, "core": core, "boots": boots,
+                 "boots_after": boots_after, "situational": situational, "skills": skills}
+        if "build_order" in raw:
+            cls._mark_changes(items, base)
+        return items
+
+    @classmethod
+    def _mark_changes(cls, items: Dict[str, Any], base: Optional[Dict[str, Any]]) -> None:
+        """
+        Qué cambió la IA frente a la build habitual de Lolalytics, para mostrarlo en la tarjeta:
+        "change" en cada objeto ({"kind": "instead", "of": ...}, "earlier", "later" o "new") y el inicio y las
+        habilidades habituales ("starting_usual", skills["usual"]) cuando son distintos.
+        """
+        if not base:
+            return
+        dd = get_ddragon()
+        base_order = [i for i in (dd.item_id_by_name(n) for n in base.get("core") or []) if i]
+        base_main = [i for i in base_order if not dd.item_is_boots(i)]
+        base_boots = next((i for i in base_order if dd.item_is_boots(i)), None)
+        base_later = {i for i in (dd.item_id_by_name(n) for n in base.get("situational") or []) if i}
+        ai_main = [item["id"] for item in items["core"]]
+        dropped = [i for i in base_main if i not in ai_main]
+
+        for position, item in enumerate(items["core"]):
+            if item["id"] in base_main:
+                usual = base_main.index(item["id"])
+                if usual != position:
+                    item["change"] = {"kind": "earlier" if position < usual else "later"}
+            elif dropped:
+                item["change"] = {"kind": "instead", "of": dd.item_name(dropped.pop(0))}
+            elif item["id"] not in base_later:
+                item["change"] = {"kind": "new"}   # ni en el core ni entre los siguientes objetos habituales
+
+        boots = items.get("boots")
+        if boots and base_boots and not boots.get("from_base"):
+            if boots["id"] != base_boots:
+                boots["change"] = {"kind": "instead", "of": dd.item_name(base_boots)}
+            elif items.get("boots_after") is not None:
+                usual_after = sum(1 for i in base_order[:base_order.index(base_boots)] if not dd.item_is_boots(i))
+                if items["boots_after"] != usual_after:
+                    boots["change"] = {"kind": "earlier" if items["boots_after"] < usual_after else "later"}
+
+        usual_start = cls._resolve_starting(base.get("starting"))
+        if items.get("starting") and usual_start and not items.get("starting_from_base"):
+            key = lambda entries: sorted((e["id"], e["count"]) for e in entries)
+            if key(items["starting"]) != key(usual_start):
+                items["starting_usual"] = " + ".join(f"{e['count']}× {e['name']}" if e["count"] > 1 else e["name"]
+                                                     for e in usual_start)
+
+        skills = items.get("skills")
+        if skills and not skills.get("from_base") and base.get("skills"):
+            usual = " > ".join(base["skills"])
+            if usual != skills["order"]:
+                skills["usual"] = usual
 
     def _request_plan(self, provider: str, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        dd = get_ddragon()
         ctx = {**ctx, "base_build": self._base_build(ctx),
-               "item_catalog": [i["name"] for i in get_ddragon().completed_items()]}
+               "item_catalog": [i["name"] for i in dd.completed_items()],
+               "starter_catalog": dd.starter_items()}
         label = f"estrategia ({ctx['me']['champion']}, {ctx['phase']})"
         if provider == "gemini":
             models = list(dict.fromkeys([self.model_for("gemini"), GEMINI_FALLBACK_MODEL]))
@@ -571,7 +725,7 @@ class GamePlanService:
         if not plan:
             raise ValueError("plan vacío")
         return {"status": "ok", "headline": data.get("headline", ""), "plan": plan, "model": model,
-                "items": self.resolve_items(data.get("items")),
+                "items": self.resolve_items(data.get("items"), ctx.get("base_build")),
                 "summary": self.clean_summary(data.get("summary")),
                 "timeline": self.clean_timeline(data.get("timeline")),
                 "power": self.clean_power(data.get("power")),

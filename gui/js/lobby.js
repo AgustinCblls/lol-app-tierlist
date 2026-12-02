@@ -19,6 +19,13 @@ function checkLoLStatus() {
         const currentPhase = status.in_game ? 'in_game' : (status.in_champ_select ? 'champ_select' : 'idle');
         const scoutTabActive = document.getElementById('scout-tab').classList.contains('active');
         champSelectTicks = currentPhase === 'champ_select' ? champSelectTicks + 1 : 0;
+        // Build en vivo: cada ~9 s durante la partida, con la pestaña de Scouting abierta
+        if (currentPhase === 'in_game') {
+            if (scoutTabActive && liveBuildTicks++ % 3 === 0) loadLiveBuild();
+        } else {
+            liveBuildTicks = 0;
+            hideLiveBuild();
+        }
         if (currentPhase !== lastScoutedPhase) {
             lastScoutedPhase = currentPhase;
             if (scoutTabActive) refreshLobby();
@@ -73,6 +80,9 @@ function refreshLobby(force = false) {
         // En la carga, en partida y al terminar se siguen viendo los del draft de esta partida (guardados)
         loadPickAdvice(false);
         loadDraftVerdict(false);
+        // Build en vivo: al momento al abrir Scouting en partida (luego se refresca cada pocos segundos)
+        if (data.status === 'in_game') loadLiveBuild();
+        else hideLiveBuild();
 
         // Renderizar Balance de Equipos y Predicción de Victoria
         if (data.team_balance && balanceContainer) {

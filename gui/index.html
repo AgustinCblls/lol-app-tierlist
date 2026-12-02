@@ -16,6 +16,7 @@
     <link rel="stylesheet" href="css/riotkey.css">
     <link rel="stylesheet" href="css/picks.css">
     <link rel="stylesheet" href="css/verdict.css">
+    <link rel="stylesheet" href="css/livebuild.css">
 </head>
 <body>
     <!-- Encabezado Superior -->
@@ -275,7 +276,10 @@
                     <!-- Veredicto del draft (con los 10 campeones fijados) -->
                     <div id="draftVerdictCard" class="gp-card dv-card" style="display: none;"></div>
 
-                    <!-- Estrategia de partida generada por Claude -->
+                    <!-- Build en vivo (solo durante la partida) -->
+                    <div id="liveBuildCard" class="gp-card lb-card" style="display: none;"></div>
+
+                    <!-- Estrategia de partida generada por la IA -->
                     <div id="gamePlanCard" class="gp-card" style="display: none;"></div>
 
                     <!-- Panel Panorámico de Balance de Equipos y Predicción de Victoria -->
@@ -473,5 +477,6 @@
     <script src="js/riotkey.js"></script>
     <script src="js/picks.js"></script>
     <script src="js/verdict.js"></script>
+    <script src="js/livebuild.js"></script>
 </body>
 </html>
