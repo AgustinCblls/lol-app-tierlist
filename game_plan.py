@@ -2,15 +2,17 @@
 Estrategia de partida generada por IA (Claude o Gemini) a partir del scouting
 (campeones, roles, matchup y composición).
 
-Se pide una sola vez por composición: en Selección de Campeones cuando ya fijaste campeón y hay
-suficientes picks rivales, y otra vez en la Pantalla de Carga, cuando se conocen las 10 posiciones.
-Cada llamada puede tener coste en la API del proveedor, así que los resultados se cachean por composición.
+Tres consultas por partida: los picks recomendados (selección de campeones, en pocos segundos), el
+veredicto del draft con las runas (al cerrarse la selección) y la estrategia (pantalla de carga, con las
+10 posiciones). Cada llamada puede tener coste en la API del proveedor, así que se cachean por composición.
 
-Proveedor: "ai_provider" en config.json ("claude" o "gemini"); si no se indica, se usa el que tenga
-API key configurada (Claude primero).
+Proveedor y modelo: se eligen en la app (botón «🧠 IA»), que los guarda como "ai_provider" y
+"claude_model" / "gemini_model" en config.json. Sin "ai_provider" se usa el proveedor que tenga API key
+(Claude primero).
 """
 import os
 import json
+import queue
 import re
 import logging
 import threading
@@ -23,32 +25,94 @@ from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
 from cache import TTLCache
-from config import get_setting
+from config import get_setting, set_setting
 from ddragon import STARTING_GOLD, get_ddragon
 
 log = logging.getLogger(__name__)
 
+# Cambia cuando cambian los prompts: el historial de la IA guarda con qué versión se generó cada consejo
+PROMPT_VERSION = "2026-12-10a"
+
 DEFAULT_MODEL = "claude-opus-5-5"
-# Bajo esfuerzo: en champ select la respuesta tiene que llegar en pocos segundos
-DEFAULT_EFFORT = "low"
 # Flash Lite: en el nivel gratuito tiene mucha más cuota diaria (500 peticiones/día frente a 20 de
 # 3.8 Flash) y responde rápido, que es lo que importa en el draft y en la pantalla de carga
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 # Si el principal está saturado (5xx), no responde o se quedó sin cuota (429), se prueba con este
 GEMINI_FALLBACK_MODEL = "gemini-3.8-flash"
-GEMINI_TIMEOUT_MS = 30_000
+# La estrategia razona más (nivel medio) y el modelo de respaldo tarda más que Flash-Lite
+GEMINI_TIMEOUT_MS = 45_000
+# El razonamiento de Gemini cuenta dentro de este máximo: con poco margen la respuesta llega cortada
+GEMINI_MAX_OUTPUT_TOKENS = 16_384
 GEMINI_RETRY_CODES = (500, 503, 504)
+# Si todos los modelos de Gemini están saturados, se espera un poco y se prueba otra vuelta, siempre que
+# quede tiempo: los picks y el veredicto tienen que llegar dentro de la selección de campeones
+GEMINI_RETRY_WAIT_SECONDS = 3
+TASK_RETRY_SECONDS = {"picks": 12, "draft": 12, "plan": 40}
 # Tras un error, los refrescos automáticos no reintentan hasta pasado este tiempo
 ERROR_RETRY_SECONDS = 60
+# Espera máxima para descargar las habilidades que falten antes de consultar a la IA (el veredicto del draft
+# llega al cerrar la selección y no puede esperar; la estrategia, en la pantalla de carga, sí)
+KIT_WAIT_SECONDS = {"draft": 1.5, "plan": 8.0}
 PROVIDER_NAMES = {"claude": "Claude", "gemini": "Gemini"}
-# En champ select se espera a ver al menos estos picks rivales antes de generar automáticamente
+
+# Cuánto razona la IA en cada consulta («effort» en Claude, «thinking_level» en Gemini). Los picks y el
+# veredicto del draft tienen que llegar en segundos; la estrategia se pide en la pantalla de carga, donde
+# hay más de un minuto, y es la respuesta más compleja. «claude_effort» / «gemini_thinking» en config.json
+# fijan un mismo nivel para las tres.
+TASK_EFFORT = {"picks": "low", "draft": "low", "plan": "medium"}
+
+# Consultas que se piden sin razonamiento extendido (Claude): los picks tienen que llegar dentro de tu turno
+# (30 s) y son elegir entre listas ya calculadas. Con el razonamiento adaptativo, que Haiku 5.5 usa aunque el
+# esfuerzo sea «low», tardaban de 3 a 8 s y alguna vez casi 30.
+TASK_THINKING_OFF = {"picks"}
+# Cómo se apaga en cada modelo (solo con esfuerzo «high» o menor). Opus 5.5 no permite apagarlo: razona siempre.
+CLAUDE_THINKING_OFF = {"claude-haiku-5-5": {"type": "disabled"}, "claude-sonnet-5-5": {"type": "between_tools"}}
+THINKING_OFF_EFFORTS = ("low", "medium", "high")
+# Si la consulta no respondió en estos segundos, se lanza un segundo intento igual en paralelo y vale el primero
+# que llegue: una respuesta lenta suele ser una espera puntual del servidor y el segundo intento la esquiva.
+# Solo cuesta una consulta más cuando se dispara.
+TASK_HEDGE_SECONDS = {"picks": 8.0}
+
+# Server-side fallback de Anthropic (si el modelo rechaza la petición, la reintenta otro modelo en la misma
+# llamada). Solo lo admiten estos modelos: Haiku no tiene fallback y con una lista de modelos daría error.
+CLAUDE_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+CLAUDE_FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"}
+
+# Modelos que se pueden elegir desde la app (botón «🧠 IA»)
+AI_MODELS = [
+    {"id": "claude-opus-5-5", "provider": "claude", "name": "Claude Opus 5.5", "note": "el que mejor razona; el más caro"},
+    {"id": "claude-sonnet-5-5", "provider": "claude", "name": "Claude Sonnet 5.5", "note": "intermedio; la mitad de precio que Opus"},
+    {"id": "claude-haiku-5-5", "provider": "claude", "name": "Claude Haiku 5.5", "note": "rápido y muy barato"},
+    {"id": "gemini-3.5-flash-lite", "provider": "gemini", "name": "Gemini 3.5 Flash-Lite", "note": "gratis; unas 500 consultas por día"},
+    {"id": "gemini-3.8-flash", "provider": "gemini", "name": "Gemini 3.8 Flash", "note": "gratis; unas 20 consultas por día"},
+]
 
 PLAN_KINDS = ["route", "lane", "rival", "win_condition", "teamfight", "objectives", "alert"]
 
+# Vista nueva: resumen de 3 líneas, línea de tiempo por fases y curva de fuerza de los dos equipos.
+# Sale de la misma consulta que el plan clásico (la interfaz permite volver a la vista clásica).
+TIMELINE_PHASES = ["0-3", "3-14", "14-25", "25+"]
+_POWER = {"type": "object", "properties": {k: {"type": "integer"} for k in ("early", "mid", "late")},
+          "required": ["early", "mid", "late"], "additionalProperties": False}
+_ITEM_WITH_REASON = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}, "reason": {"type": "string"}},
+    "required": ["name", "reason"],
+    "additionalProperties": False,
+}
+_SITUATIONAL_ITEM = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}, "reason": {"type": "string"}, "replaces": {"type": "string"}},
+    "required": ["name", "reason", "replaces"],
+    "additionalProperties": False,
+}
+
+# El orden de las propiedades es el orden en que el modelo escribe la respuesta: primero el análisis
+# (plan, fases, curva y objetos) y al final el resumen y el titular, que resumen lo anterior. Un modelo
+# que razona poco antes de responder decide mejor así que comprometiéndose primero con la conclusión.
 PLAN_SCHEMA = {
     "type": "object",
     "properties": {
-        "headline": {"type": "string"},
         "plan": {
             "type": "array",
             "items": {
@@ -62,70 +126,71 @@ PLAN_SCHEMA = {
                 "additionalProperties": False,
             },
         },
-    },
-    "required": ["headline", "plan", "items", "summary", "timeline", "power"],
-    "additionalProperties": False,
-}
-
-# Vista nueva: resumen de 3 líneas, línea de tiempo por fases y curva de fuerza de los dos equipos.
-# Sale de la misma consulta que el plan clásico (la interfaz permite volver a la vista clásica).
-TIMELINE_PHASES = ["0-3", "3-14", "14-25", "25+"]
-_POWER = {"type": "object", "properties": {k: {"type": "integer"} for k in ("early", "mid", "late")},
-          "required": ["early", "mid", "late"], "additionalProperties": False}
-PLAN_SCHEMA["properties"]["summary"] = {
-    "type": "object",
-    "properties": {"do": {"type": "string"}, "avoid": {"type": "string"}, "goal": {"type": "string"}},
-    "required": ["do", "avoid", "goal"],
-    "additionalProperties": False,
-}
-PLAN_SCHEMA["properties"]["timeline"] = {
-    "type": "array",
-    "items": {
-        "type": "object",
-        "properties": {
-            "phase": {"type": "string", "enum": TIMELINE_PHASES},
-            "edge": {"type": "string", "enum": ["ally", "enemy", "even"]},
-            "text": {"type": "string"},
+        "timeline": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "phase": {"type": "string", "enum": TIMELINE_PHASES},
+                    "edge": {"type": "string", "enum": ["ally", "enemy", "even"]},
+                    "text": {"type": "string"},
+                },
+                "required": ["phase", "edge", "text"],
+                "additionalProperties": False,
+            },
         },
-        "required": ["phase", "edge", "text"],
-        "additionalProperties": False,
+        "power": {
+            "type": "object",
+            "properties": {"ally": _POWER, "enemy": _POWER},
+            "required": ["ally", "enemy"],
+            "additionalProperties": False,
+        },
+        "items": {
+            "type": "object",
+            "properties": {
+                "starting": {"type": "array", "items": {"type": "string"}},
+                # Orden de compra: la build completa (botas incluidas), en el orden en que se compran
+                "build_order": {"type": "array", "items": _ITEM_WITH_REASON},
+                # Alternativas según la partida, con el objeto de la build al que reemplazan
+                "situational": {"type": "array", "items": _SITUATIONAL_ITEM},
+                "skills": {"type": "object", "properties": {"order": {"type": "string"}, "reason": {"type": "string"}},
+                           "required": ["order", "reason"], "additionalProperties": False},
+            },
+            "required": ["starting", "build_order", "situational", "skills"],
+            "additionalProperties": False,
+        },
+        "summary": {
+            "type": "object",
+            "properties": {"do": {"type": "string"}, "avoid": {"type": "string"}, "goal": {"type": "string"}},
+            "required": ["do", "avoid", "goal"],
+            "additionalProperties": False,
+        },
+        "headline": {"type": "string"},
     },
-}
-PLAN_SCHEMA["properties"]["power"] = {
-    "type": "object",
-    "properties": {"ally": _POWER, "enemy": _POWER},
-    "required": ["ally", "enemy"],
+    "required": ["plan", "timeline", "power", "items", "summary", "headline"],
     "additionalProperties": False,
 }
-
-_ITEM_WITH_REASON = {
-    "type": "object",
-    "properties": {"name": {"type": "string"}, "reason": {"type": "string"}},
-    "required": ["name", "reason"],
-    "additionalProperties": False,
-}
-PLAN_SCHEMA["properties"]["items"] = {
-    "type": "object",
-    "properties": {
-        "starting": {"type": "array", "items": {"type": "string"}},
-        # Orden de compra: los objetos centrales y las botas, en el orden en que se compran
-        "build_order": {"type": "array", "items": _ITEM_WITH_REASON},
-        "situational": {"type": "array", "items": _ITEM_WITH_REASON},
-        "skills": {"type": "object", "properties": {"order": {"type": "string"}, "reason": {"type": "string"}},
-                   "required": ["order", "reason"], "additionalProperties": False},
-    },
-    "required": ["starting", "build_order", "situational", "skills"],
-    "additionalProperties": False,
-}
-MAX_CORE_ITEMS = 3
-MAX_SITUATIONAL_ITEMS = 4
+# Build completa: 6 huecos (unas botas y 5 objetos, o 6 objetos si el campeón no compra botas)
+FULL_BUILD_SLOTS = 6
+MAX_CORE_ITEMS = FULL_BUILD_SLOTS
+MAX_SITUATIONAL_ITEMS = 6
+MIN_SITUATIONAL_ITEMS = 2     # si la IA da menos (o se descartan), se completan con los habituales de Lolalytics
 MAX_STARTING_ITEMS = 5
+# Objetos que construye tu campeón según Lolalytics (% de partidas en que lo compra):
+POOL_PROMPT_SIZE = 20         # cuántos se le pasan a la IA
+POOL_MIN_PICK = 1.0           # desde qué % cuentan como opción habitual (prompt, relleno y otras opciones)
+POOL_FIT_MIN_PICK = 0.3       # desde qué % un objeto «encaja» con el campeón aunque su tipo no lo parezca
+MAX_OTHER_OPTIONS = 8         # otras opciones habituales que se muestran debajo de la build
+SUPPORT_ROLES = ("utility", "support")
 
 SYSTEM_PROMPT = """Eres un coach de League of Legends de nivel alto. Recibes los datos de una partida que está por empezar \
-(campeones, roles, rangos, matchup de línea según Lolalytics y composición de daño) y devuelves un plan de juego \
-concreto para el jugador marcado como "TÚ", en español.
+(campeones, roles, rangos, hechizos e historial reciente de los jugadores, habilidades de cada campeón, matchup de línea \
+según Lolalytics y composición de daño) y devuelves un plan de juego concreto para el jugador marcado como "TÚ", en español.
 
-Cómo escribir el plan:
+Escribe la respuesta en el orden de sus campos: primero el análisis (plan, línea de tiempo, curva de fuerza y objetos) \
+y al final el resumen ("summary") y el titular ("headline"), que resumen lo anterior y tienen que ser coherentes con ello.
+
+Cómo escribir el plan ("plan"):
 - Entre 4 y 6 puntos. Cada uno con un título corto en mayúsculas (por ejemplo "RUTA", "JUNGLA RIVAL", \
 "FASE DE LÍNEA", "WIN CONDITION", "ALERTA") y un texto de 1 a 3 frases.
 - Sé específico: nombra campeones, niveles, habilidades, objetivos y momentos de la partida. Nada de consejos genéricos \
@@ -137,30 +202,15 @@ cómo jugar alrededor de su jungla.
 - Incluye siempre la condición de victoria del equipo y 1 o 2 alertas sobre las amenazas rivales más peligrosas.
 - Basa el plan en los datos recibidos. Si las posiciones rivales no se conocen todavía, dedúcelas de los campeones y \
 dilo en el texto cuando importe. Las posiciones marcadas como "posición deducida" no están confirmadas por el juego: no las des por seguras (por ejemplo, "si Fiora va top..."). No inventes estadísticas que no estén en los datos.
-- "headline" es un resumen de una frase del plan.
-
-Objetos ("items"): la build completa para esta partida, adaptada a los campeones rivales y en orden de compra. \
-Parte de la build base de Lolalytics que recibes y cambia algo solo si la composición rival lo justifica.
-- "starting": los objetos de inicio, del catálogo de inicio y sin pasar de 500 de oro en total. Repite el nombre \
-para comprar dos (por ejemplo dos veces "Health Potion"). Normalmente el de Lolalytics; otro solo con motivo \
-(por ejemplo, Doran's Shield contra un rival de mucho poke).
-- "build_order": 3 objetos centrales y unas botas, EN EL ORDEN EN QUE SE COMPRAN (las botas donde toque: antes, \
-entre o después de los centrales), cada uno con un motivo corto. Adelanta un objeto si la amenaza rival lo pide \
-(por ejemplo, resistencia mágica temprana contra un rival AP que va a dominar la línea).
-- "situational": de 2 a 4 objetos situacionales, cada uno con un motivo corto que nombre al campeón o la amenaza \
-rival concreta (anticuración contra Soraka, resistencia mágica contra un equipo AP, penetración contra tanques...).
-- "skills": "order" es la prioridad para subir habilidades, por ejemplo "Q > E > W" (la R siempre que se pueda); \
-parte de la de Lolalytics. "reason": por qué, en una frase.
-- Los nombres de objetos tienen que ser EXACTAMENTE los de los catálogos que recibes (en inglés, tal cual). Los \
-motivos, en español.
+- Habilidades: nombra solo las que aparecen en la lista de habilidades de cada campeón, que es la del parche actual. \
+No le atribuyas a un campeón habilidades ni efectos que no estén ahí (por ejemplo, una definitiva global a quien no la \
+tiene). Si un campeón no tiene lista, no detalles sus habilidades.
+- Jugadores: ten en cuenta sus hechizos (un rival con Ignite, Teleport o Exhaust cambia cómo jugar la línea), si alguien \
+juega un campeón que no está entre los que más jugó últimamente (puede tener poca experiencia con él) y las rachas de \
+victorias. No inventes datos de los jugadores que no estén en los datos.
 
 Tipos ("kind") de cada punto: route (ruta de jungla), lane (fase de línea), rival (duelo con el rival directo o el \
 jungla rival), win_condition, teamfight, objectives (dragones, heraldo, barón, visión), alert.
-
-Resumen para leer en 5 segundos ("summary"), una frase corta y concreta cada uno:
-- "do": lo más importante que tienes que hacer.
-- "avoid": lo que no tienes que hacer.
-- "goal": el objetivo de tu equipo para ganar.
 
 Línea de tiempo ("timeline"): exactamente 4 fases, en orden: "0-3" (niveles 1-3 y primer gank/invade), "3-14" \
 (fase de línea, primeros regresos y objetos, primeros dragones/heraldo), "14-25" (caída de placas, agrupar, objetivos \
@@ -168,7 +218,46 @@ de mitad de partida) y "25+" (late game, barón y peleas decisivas). En cada una
 TÚ en esa fase, y "edge" con quién es más fuerte en ese tramo: "ally" (tu equipo), "enemy" o "even".
 
 Curva de fuerza ("power"): de 1 a 5, cuánta fuerza tiene cada equipo ("ally" el tuyo, "enemy" el rival) en early, mid \
-y late según sus campeones (picos de poder, escalado). Que sea coherente con "edge" de la línea de tiempo."""
+y late según sus campeones (picos de poder, escalado). Que sea coherente con "edge" de la línea de tiempo.
+
+Objetos ("items"): la build completa para esta partida, adaptada a los campeones rivales y en orden de compra. \
+Parte de la build base de Lolalytics que recibes y cambia algo solo si la composición rival lo justifica.
+- "starting": los objetos de inicio, del catálogo de inicio y sin pasar de 500 de oro en total. Repite el nombre \
+para comprar dos (por ejemplo dos veces "Health Potion"). Normalmente el de Lolalytics; otro solo con motivo \
+(por ejemplo, Doran's Shield contra un rival de mucho poke).
+- "build_order": la build COMPLETA de 6 huecos, EN EL ORDEN EN QUE SE COMPRAN: unas botas y 5 objetos (si eres \
+support, tu objeto de support es uno de esos 5; si tu campeón no puede comprar botas, 6 objetos). Las botas van donde \
+toque (antes, entre o después de los objetos). Cada uno con un motivo corto. Los 2 o 3 primeros son el núcleo y los \
+siguientes completan la build si la partida se alarga. Adelanta un objeto si la amenaza rival lo pide (por ejemplo, \
+resistencia mágica temprana contra un rival AP que va a dominar la línea).
+- "situational": de 3 a 6 alternativas para cambiar la build según cómo vaya la partida, distintas de los objetos de \
+"build_order". Cada una con un motivo corto que nombre al campeón o la amenaza rival concreta y cuándo comprarla \
+(anticuración si Soraka cura mucho, resistencia mágica si Zoe se alimenta...), y en "replaces" el nombre exacto del \
+objeto de "build_order" al que reemplaza.
+- Qué objetos elegir: sobre todo de la lista de objetos que construye tu campeón en tu rol (Lolalytics, con su \
+popularidad y winrate). Uno de fuera de esa lista solo si la partida lo pide y encaja con tu campeón: un tanque o un \
+support no compra objetos de crítico ni de daño de tirador, un campeón AP no compra objetos de daño físico y uno AD no \
+compra objetos de poder de habilidad. Solo un objeto de support por build.
+- Anticuración (marca [anticuración] del catálogo): no se acumula, así que como mucho un objeto con anticuración en \
+"build_order". Si ya lleva uno (por ejemplo Thornmail), no propongas otro en "situational" salvo para reemplazar a ese \
+mismo. Tampoco pongas dos objetos cuyos efectos únicos no se suman.
+- Defensa según el daño rival: mira la línea "Tipo de daño de los rivales" y las marcas [armadura] / [RM] del \
+catálogo. Armadura contra campeones AD, resistencia mágica (RM) contra campeones AP. Si la build base trae RM y el \
+rival casi no tiene AP (o armadura y casi no tiene AD), cámbiala por la resistencia que sí sirve. Botas: Plated \
+Steelcaps si 3 o más rivales son AD, Mercury's Treads si 3 o más son AP (o hay mucho control y daño mixto). \
+El motivo de un objeto de RM tiene que nombrar a un rival AP, y el de uno de armadura a un rival AD: no le atribuyas \
+daño mágico a un campeón AD ni al revés.
+- "skills": "order" es la prioridad para subir habilidades, por ejemplo "Q > E > W" (la R siempre que se pueda); \
+parte de la de Lolalytics. "reason": por qué, en una frase.
+- Los nombres de objetos tienen que ser EXACTAMENTE los de los catálogos que recibes (en inglés, tal cual). Los \
+motivos, en español.
+
+Resumen para leer en 5 segundos ("summary"), una frase corta y concreta cada uno:
+- "do": lo más importante que tienes que hacer.
+- "avoid": lo que no tienes que hacer.
+- "goal": el objetivo de tu equipo para ganar.
+
+"headline": el plan resumido en una frase."""
 
 
 def _rank_text(player: Dict[str, Any]) -> str:
@@ -186,47 +275,129 @@ def _champion_ready(name: Optional[str]) -> bool:
     return bool(name) and name not in ("Eligiendo...", "Desconocido")
 
 
+def _norm(name: Any) -> str:
+    """Nombre comparable: 'Kai'Sa', 'Kaisa' y 'KAISA' son el mismo campeón."""
+    return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
+
+
+def damage_split(players: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """Campeones de un equipo por tipo de daño ("ad", "ap", "tank") según Data Dragon; los desconocidos no cuentan."""
+    split: Dict[str, List[str]] = {"ad": [], "ap": [], "tank": []}
+    for p in players:
+        if p.get("damage") in split and _champion_ready(p.get("champion")):
+            split[p["damage"]].append(p["champion"])
+    return split
+
+
+def item_marks(item_id: Any) -> str:
+    """Marcas para el catálogo del prompt: " [armadura]", " [RM]", " [armadura, RM, anticuración]"... o ""."""
+    dd = get_ddragon()
+    resists = dd.item_resists(item_id)
+    marks = [label for key, label in (("armor", "armadura"), ("mr", "RM")) if key in resists]
+    if dd.item_antiheal(item_id):
+        marks.append("anticuración")
+    return f" [{', '.join(marks)}]" if marks else ""
+
+
+def _strip_marks(name: Any) -> Any:
+    """Nombre sin las marcas del catálogo que a veces copia la IA ("Thornmail [armadura]")."""
+    return re.sub(r"\s*\[[^\]]*\]\s*$", "", name) if isinstance(name, str) else name
+
+
+# Formato de player_profile.summarize_recent_games: "Kaisa (4P, 25.0% WR)"
+_RECENT_RE = re.compile(r"^(?P<name>.+?) \((?P<games>\d+)P, (?P<wr>[\d.]+)% WR\)$")
+
+
+def _recent_champions(player: Dict[str, Any], dd: Any = None) -> List[Dict[str, Any]]:
+    """
+    Campeones más jugados en las últimas partidas del jugador (hasta 3), si el scouting los tiene, con el
+    nombre visible ('MonkeyKing' -> 'Wukong', 'Kaisa' -> "Kai'Sa") cuando Data Dragon lo conoce.
+    """
+    out = []
+    for raw in (player.get("top_champions") or [])[:3]:
+        match = _RECENT_RE.match(str(raw))
+        if match:
+            wr = float(match["wr"])
+            name = (dd.champion_name(match["name"]) if dd else None) or match["name"]
+            out.append({"champion": name, "games": int(match["games"]), "winrate": int(wr) if wr.is_integer() else wr})
+    return out
+
+
+def _recent_text(recent: List[Dict[str, Any]]) -> str:
+    return ", ".join(f"{r['champion']} {r['games']} {'partida' if r['games'] == 1 else 'partidas'} ({r['winrate']}% WR)"
+                     for r in recent)
+
+
+def _off_champion(player: Dict[str, Any], recent: List[Dict[str, Any]], dd: Any) -> bool:
+    """True si hay historial reciente y el campeón de esta partida no está entre los que más jugó."""
+    if not recent:
+        return False
+
+    def names(champion: Any) -> set:
+        # El historial puede traer el identificador interno ("MonkeyKing") o el nombre ("Wukong")
+        return {n for n in (_norm(champion), _norm(dd.champion_folder(champion))) if n}
+
+    wanted = names(player.get("champion_name"))
+    return bool(wanted) and not any(names(r["champion"]) & wanted for r in recent)
+
+
+def _streak_text(player: Dict[str, Any]) -> str:
+    """Solo las rachas de victorias: la app no etiqueta a otros jugadores en negativo (normas de Riot)."""
+    count = int(player.get("streak_count") or 0)
+    return f"racha de {count} victorias" if player.get("streak_type") == "W" and count >= 3 else ""
+
+
 PICKS_SYSTEM_PROMPT = """Eres un coach de draft de League of Legends. Estoy en la selección de campeones de una ranked \
 y tengo pocos segundos para elegir. Con el draft actual y las listas de candidatos, recomiéndame qué pickear.
 
+Responde en el orden de los campos: primero lo que necesita el draft y las dos listas, y al final tu recomendación \
+("best"), que sale de comparar los candidatos.
+
+- "summary": una frase sobre el draft para mí (qué necesita mi equipo o qué evitar).
+- "meta": hasta 3 campeones de la lista "Mejores picks del meta", del mejor al peor.
+- "pool": hasta 3 campeones de la lista "Mi pool", del mejor al peor.
 - "best": tu recomendación final, UN solo campeón de cualquiera de las listas: el que elegirías tú en mi lugar. \
 Pesa sobre todo el matchup contra mi rival de línea (o, si aún no eligió, que no me puedan counterear fácil), \
 luego lo que necesita mi equipo y mi experiencia con el campeón. "reason": por qué, en una frase.
-- "meta": hasta 3 campeones de la lista "Mejores picks del meta", del mejor al peor.
-- "pool": hasta 3 campeones de la lista "Mi pool", del mejor al peor.
 - Usa SOLO campeones de las listas, con el nombre exacto.
 - Cada "reason" en español, una frase corta y concreta: contra qué rival gana, qué aporta a la composición \
 o qué riesgo tiene. Usa los datos de las listas, no inventes porcentajes. "pick de nicho" significa que casi \
 nadie lo juega en ese rol y su winrate es de especialistas.
-- "summary": una frase sobre el draft para mí (qué necesita mi equipo o qué evitar)."""
+- Los winrates de matchups ya combinan el parche actual con los anteriores: cita el combinado. Lo de cada parche \
+es para ver si el matchup cambió; "↑ mejor en" o "↓ peor en" marca un cambio claro en el parche actual."""
 
 _PICK_ITEM = {"type": "object", "properties": {"champion": {"type": "string"}, "reason": {"type": "string"}},
               "required": ["champion", "reason"], "additionalProperties": False}
 
+# La recomendación final va al final: el modelo la escribe después de repasar las dos listas
 PICKS_SCHEMA = {
     "type": "object",
     "properties": {
-        "best": _PICK_ITEM,
         "summary": {"type": "string"},
         "meta": {"type": "array", "items": _PICK_ITEM},
         "pool": {"type": "array", "items": _PICK_ITEM},
+        "best": _PICK_ITEM,
     },
-    "required": ["best", "summary", "meta", "pool"],
+    "required": ["summary", "meta", "pool", "best"],
     "additionalProperties": False,
 }
 PICKS_PROMPT_LIST_SIZE = 8   # candidatos de cada lista que ve la IA
 
 
-DRAFT_SYSTEM_PROMPT = """Eres un coach de draft de League of Legends. Los 10 campeones de una ranked ya están elegidos y la partida empieza en segundos. Con los matchups por línea (datos de Lolalytics) y las composiciones, explícame en español, de forma breve y concreta, cómo es el draft para MI equipo.
+DRAFT_SYSTEM_PROMPT = """Eres un coach de draft de League of Legends. Los 10 campeones de una ranked ya están elegidos y la partida empieza en segundos. Con los matchups por línea (datos de Lolalytics), las composiciones y las definitivas de cada campeón, explícame en español, de forma breve y concreta, cómo es el draft para MI equipo.
 
-- "headline": una frase con el veredicto (quién tiene mejor draft y por qué).
-- "win_condition": cómo gana mi equipo (qué fase, qué tipo de pelea o de mapa).
-- "power_curve": quién es más fuerte al principio y quién escala mejor, y en qué momento conviene pelear.
-- "synergies": la sinergia o combo más importante de cada equipo (engage, follow-up, protección...).
-- "danger": la mayor amenaza del rival y cómo evitarla.
+Responde en el orden de los campos: primero el análisis (líneas, sinergias, curva de poder y amenaza), después la \
+condición de victoria y el veredicto ("headline"), que salen de ese análisis, y al final las runas.
+
 - "lanes": una nota corta por línea (usa los nombres de línea dados) sobre cómo se juega ese matchup.
+- "synergies": la sinergia o combo más importante de cada equipo (engage, follow-up, protección...).
+- "power_curve": quién es más fuerte al principio y quién escala mejor, y en qué momento conviene pelear.
+- "danger": la mayor amenaza del rival y cómo evitarla.
+- "win_condition": cómo gana mi equipo (qué fase, qué tipo de pelea o de mapa).
+- "headline": una frase con el veredicto (quién tiene mejor draft y por qué).
 - Usa los porcentajes que te doy; no inventes números. Las posiciones marcadas como deducidas no están \
 confirmadas: no las des por seguras. No recomiendes dodgear: solo describe el draft.
+- Si recibes la lista de definitivas, nombra solo esas: no le atribuyas a un campeón una definitiva que no es la suya.
 
 Runas ("runes") para MI campeón contra este equipo rival:
 - Parte de la página base de Lolalytics que te doy. Cámbiala solo si la composición rival lo justifica (por ejemplo, \
@@ -237,17 +408,18 @@ cada fila 1, 2 y 3. "secondary": 2 runas del árbol secundario, de dos filas dis
 - Nombres EXACTOS del catálogo (en inglés). "reason": una frase en español con el porqué del cambio (o por qué \
 la base ya sirve), nombrando a los rivales."""
 
+# Primero el análisis línea por línea, después la condición de victoria y el veredicto, y al final las runas
 DRAFT_SCHEMA = {
     "type": "object",
     "properties": {
-        "headline": {"type": "string"},
-        "win_condition": {"type": "string"},
-        "power_curve": {"type": "string"},
-        "synergies": {"type": "string"},
-        "danger": {"type": "string"},
         "lanes": {"type": "array", "items": {"type": "object", "properties": {
             "lane": {"type": "string"}, "note": {"type": "string"}},
             "required": ["lane", "note"], "additionalProperties": False}},
+        "synergies": {"type": "string"},
+        "power_curve": {"type": "string"},
+        "danger": {"type": "string"},
+        "win_condition": {"type": "string"},
+        "headline": {"type": "string"},
         "runes": {"type": "object", "properties": {
             "primary_style": {"type": "string"}, "keystone": {"type": "string"},
             "primary": {"type": "array", "items": {"type": "string"}},
@@ -257,7 +429,7 @@ DRAFT_SCHEMA = {
             "required": ["primary_style", "keystone", "primary", "secondary_style", "secondary", "reason"],
             "additionalProperties": False},
     },
-    "required": ["headline", "win_condition", "power_curve", "synergies", "danger", "lanes", "runes"],
+    "required": ["lanes", "synergies", "power_curve", "danger", "win_condition", "headline", "runes"],
     "additionalProperties": False,
 }
 
@@ -267,15 +439,30 @@ class PlanError(Exception):
 
 
 class GamePlanService:
-    def __init__(self, build_provider: Optional[Callable[[str, Optional[str]], Optional[Dict[str, Any]]]] = None):
+    def __init__(self, build_provider: Optional[Callable[[str, Optional[str]], Optional[Dict[str, Any]]]] = None,
+                 history: Any = None):
         # build_provider(campeón, rol) -> build de Lolalytics, para que la IA parta de la build del meta
         self._build_provider = build_provider
+        # Historial de la IA (ai_history.AIHistory): cada consejo con su modelo, para cruzarlo con el resultado
+        self._history = history
         self._cache = TTLCache(ttl_seconds=3600, max_entries=50)
         # Último error por composición: los refrescos automáticos lo devuelven en vez de volver a llamar
         # a la API en bucle. El botón «Reintentar» (force=True) siempre hace una petición nueva.
         self._errors = TTLCache(ttl_seconds=ERROR_RETRY_SECONDS, max_entries=50)
         self._lock = threading.Lock()
         self._clients: Dict[str, Any] = {}
+
+    def _record(self, task: str, provider: str, model: str, **fields: Any) -> None:
+        """Guarda la consulta en el historial de la IA; un fallo aquí nunca afecta a la respuesta."""
+        if self._history is None:
+            return
+        try:
+            effort = self.effort_for(task, provider)
+            thinking_off = provider == "claude" and self.claude_thinking(task, model, effort) is not None
+            self._history.record(task, provider=provider, model=model, effort=effort,
+                                 thinking="off" if thinking_off else None, prompt_version=PROMPT_VERSION, **fields)
+        except Exception:
+            log.exception("No se pudo guardar la consulta en el historial de la IA")
 
     # --------------------------------------------------------- proveedor
 
@@ -299,23 +486,130 @@ class GamePlanService:
     def is_configured(self) -> bool:
         return self.provider() is not None
 
+    # ----------------------------------------------------------- guardar una key
+
+    @staticmethod
+    def clean_key(raw: Any) -> str:
+        """
+        La key tal como se pegó, sin lo que se cuela al copiar: espacios, caracteres invisibles, comillas o
+        un «ANTHROPIC_API_KEY=» delante.
+        """
+        key = re.sub(r"[​-‏⁠﻿]", "", str(raw or "")).strip().strip("'\"`").strip()
+        key = re.sub(r"^(export\s+)?(ANTHROPIC_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY)\s*[=:]\s*", "", key, flags=re.I)
+        return key.strip().strip("'\"`").strip()
+
+    @staticmethod
+    def guess_provider(key: str) -> Optional[str]:
+        """Por el formato: las de Anthropic empiezan por «sk-ant-», las de Google AI Studio por «AIza» o «AQ.»."""
+        if key.lower().startswith("sk-ant"):
+            return "claude"
+        if key.startswith(("AIza", "AQ.")):
+            return "gemini"
+        return None
+
+    @staticmethod
+    def check_key(provider: str, key: str) -> Optional[bool]:
+        """¿La acepta el proveedor? Consulta un modelo (sin generar texto, sin coste). None: no se pudo comprobar."""
+        try:
+            if provider == "claude":
+                anthropic.Anthropic(api_key=key, timeout=15.0, max_retries=0).models.retrieve(DEFAULT_MODEL)
+            else:
+                client = genai.Client(api_key=key, http_options=genai_types.HttpOptions(
+                    timeout=15_000, retry_options=genai_types.HttpRetryOptions(attempts=1)))
+                client.models.get(model=DEFAULT_GEMINI_MODEL)
+            return True
+        except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
+            return False
+        except anthropic.NotFoundError:
+            return True   # la key vale; ese modelo concreto no
+        except genai_errors.APIError as e:
+            return True if e.code == 404 else (False if e.code in (400, 401, 403) else None)
+        except Exception as e:
+            log.warning("No se pudo comprobar una key de %s: %s", provider, e)
+            return None
+
+    def save_key(self, raw: Any) -> Dict[str, Any]:
+        """
+        Guarda una key pegada en la app. Se comprueba antes de guardarla: una key rechazada nunca reemplaza a la
+        que ya había. Si el formato no dice de quién es, se prueba con Anthropic y con Google.
+        """
+        key = self.clean_key(raw)
+        if len(key) < 20 or any(c.isspace() for c in key):
+            return {"ok": False, "message": "Eso no parece una API key completa. Cópiala entera, sin espacios."}
+        guess = self.guess_provider(key)
+        for provider in ([guess] if guess else ["claude", "gemini"]):
+            valid = self.check_key(provider, key)
+            if valid is False:
+                continue
+            if valid is None and not guess:
+                break   # sin conexión y formato desconocido: no se sabe dónde guardarla
+            set_setting("anthropic_api_key" if provider == "claude" else "gemini_api_key", key)
+            set_setting("ai_provider", provider)
+            log.info("API key de %s guardada en config.json%s", provider, "" if valid else " (sin comprobar)")
+            return {"ok": True, "provider": provider, "checked": bool(valid)}
+        if guess:
+            return {"ok": False, "message": f"{PROVIDER_NAMES[guess]} rechazó la key. No se guardó (la anterior sigue)."}
+        return {"ok": False, "message": "Ni Anthropic ni Google aceptaron esa key, así que no se guardó. Las de Claude "
+                                        "empiezan por «sk-ant-» y la consola solo la muestra completa al crearla: si no "
+                                        "la copiaste entonces, crea una nueva."}
+
     @staticmethod
     def model_for(provider: str) -> str:
         if provider == "gemini":
             return get_setting("gemini_model") or DEFAULT_GEMINI_MODEL
         return get_setting("claude_model") or DEFAULT_MODEL
 
+    @staticmethod
+    def model_name(model_id: Optional[str]) -> Optional[str]:
+        """Nombre legible ('claude-haiku-5-5' -> 'Claude Haiku 5.5'); el ID tal cual si no es de la lista."""
+        return next((m["name"] for m in AI_MODELS if m["id"] == model_id), model_id)
+
+    def keys(self) -> Dict[str, bool]:
+        """Qué proveedores tienen API key guardada (sin exponer las keys)."""
+        return {"claude": bool(self._anthropic_key()), "gemini": bool(self._gemini_key())}
+
+    def model_choices(self) -> List[Dict[str, Any]]:
+        """Modelos para elegir en la app, con si su proveedor tiene key y cuál está en uso."""
+        provider, keys = self.provider(), self.keys()
+        choices = [dict(m) for m in AI_MODELS]
+        # Un modelo puesto a mano en config.json («claude_model» / «gemini_model») también aparece
+        for p in ("claude", "gemini"):
+            custom = self.model_for(p)
+            if not any(m["id"] == custom for m in choices):
+                choices.append({"id": custom, "provider": p, "name": custom, "note": "puesto en config.json"})
+        for m in choices:
+            m["available"] = keys[m["provider"]]
+            m["selected"] = m["provider"] == provider and m["id"] == self.model_for(provider)
+        return choices
+
+    def select_model(self, model_id: str) -> Dict[str, Any]:
+        """Elige el modelo desde la app (y con él el proveedor). Devuelve el estado nuevo, ya comprobado."""
+        choice = next((m for m in self.model_choices() if m["id"] == model_id), None)
+        if not choice:
+            return {**self.status(), "ok": False, "message": "Ese modelo no está en la lista."}
+        if not choice["available"]:
+            return {**self.status(), "ok": False,
+                    "message": f"Primero guarda una API key de {PROVIDER_NAMES[choice['provider']]}."}
+        set_setting("claude_model" if choice["provider"] == "claude" else "gemini_model", model_id)
+        set_setting("ai_provider", choice["provider"])
+        log.info("Modelo de IA elegido: %s", model_id)
+        return {**self.status(validate=True), "ok": True}
+
     def status(self, validate: bool = False) -> Dict[str, Any]:
         """
         Estado de la IA para la interfaz. Con validate=True consulta el modelo en la API del proveedor
         (no genera texto, así que no tiene coste) para comprobar que la key funciona.
         valid: True / False / None (no se pudo comprobar, por ejemplo sin conexión).
+        keys: qué proveedores tienen key; models: los modelos que se pueden elegir.
         """
         provider = self.provider()
+        extra = {"keys": self.keys(), "models": self.model_choices()}
         if not provider:
-            return {"configured": False, "provider": None, "model": None, "valid": False}
+            return {"configured": False, "provider": None, "provider_id": None, "model": None, "model_name": None,
+                    "valid": False, **extra}
         model = self.model_for(provider)
-        result = {"configured": True, "provider": PROVIDER_NAMES[provider], "model": model, "valid": None}
+        result = {"configured": True, "provider": PROVIDER_NAMES[provider], "provider_id": provider, "model": model,
+                  "model_name": self.model_name(model), "valid": None, **extra}
         if not validate:
             return result
         try:
@@ -326,12 +620,13 @@ class GamePlanService:
             result["valid"] = True
         except genai_errors.APIError as e:
             if e.code == 404:
-                result.update(valid=True, message=f"La key funciona, pero el modelo {model} no está disponible. "
-                                                  "Cámbialo con «gemini_model» en config.json.")
+                result.update(valid=True, message=f"La key funciona, pero el modelo {model} no está disponible "
+                                                  "(gemini_model). Elige otro en la lista.")
             else:
                 result.update(valid=False, message="La API key de Gemini fue rechazada.")
         except anthropic.NotFoundError:
-            result.update(valid=True, message=f"La key funciona, pero el modelo {model} no está disponible.")
+            result.update(valid=True, message=f"La key funciona, pero el modelo {model} no está disponible. "
+                                              "Elige otro en la lista.")
         except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
             result.update(valid=False, message="La API key de Anthropic fue rechazada.")
         except Exception as e:
@@ -372,6 +667,7 @@ class GamePlanService:
         in_game = scout["status"] == "in_game"
 
         def describe(p: Dict[str, Any]) -> Dict[str, Any]:
+            recent = _recent_champions(p, dd)
             return {
                 "champion": p.get("champion_name"),
                 # En champ select los rivales no traen posición: Claude la deduce de los campeones
@@ -380,6 +676,12 @@ class GamePlanService:
                 "role_inferred": bool(p.get("position_inferred")),
                 "damage": dd.damage_type(p.get("champion_id") or p.get("champion_name")) or "",
                 "rank": _rank_text(p),
+                # Hechizos de invocador (Flash, Teleport, Ignite...): cambian cómo se juega la línea
+                "spells": [s for s in p.get("spells") or [] if s],
+                # Campeones más jugados en sus últimas partidas y si este no está entre ellos
+                "recent": _recent_text(recent),
+                "off_champion": _off_champion(p, recent, dd),
+                "streak": _streak_text(p),
             }
 
         my_role = (me.get("assigned_position") or "").lower()
@@ -423,17 +725,53 @@ class GamePlanService:
         return "|".join([ctx["phase"], ctx["me"]["champion"], ctx["me"]["role"], team(ctx["allies"]), team(ctx["enemies"])])
 
     @staticmethod
+    def player_details(p: Dict[str, Any]) -> str:
+        """Hechizos, últimas partidas y racha del jugador, para su línea del prompt ('' si no hay datos)."""
+        out = []
+        if p.get("spells"):
+            out.append("hechizos " + " + ".join(p["spells"]))
+        if p.get("recent"):
+            out.append("últimas partidas: " + p["recent"])
+        if p.get("off_champion"):
+            out.append(f"{p['champion']} no está entre los que más jugó últimamente")
+        if p.get("streak"):
+            out.append(p["streak"])
+        return "; ".join(out)
+
+    @staticmethod
+    def kit_line(champion: str, kit: Dict[str, Any], ult_only: bool = False) -> str:
+        """Una línea con las habilidades del campeón (o solo su definitiva) para el prompt."""
+        def spell(s: Dict[str, Any]) -> str:
+            cooldown = f" (CD {s['cooldown']} s)" if s.get("cooldown") and s["cooldown"] != "0" else ""
+            return f"{s['key']} {s['name']}{cooldown}" + (f": {s['text']}" if s.get("text") else "")
+
+        spells = [s for s in kit.get("spells") or [] if s.get("name")]
+        if ult_only:
+            ult = next((s for s in spells if s.get("key") == "R"), None)
+            return f"- {champion}: {spell(ult)}" if ult else ""
+        passive = kit.get("passive") or {}
+        parts = ([f"pasiva {passive['name']}" + (f": {passive['text']}" if passive.get("text") else "")]
+                 if passive.get("name") else [])
+        parts += [spell(s) for s in spells]
+        # «·» separa habilidades: algunos nombres ya traen «|» (las de dos formas, como las de Yunara)
+        return f"- {champion}: " + " · ".join(parts) if parts else ""
+
+    @staticmethod
     def format_prompt(ctx: Dict[str, Any]) -> str:
+        details = GamePlanService.player_details
+
         def line(p: Dict[str, Any]) -> str:
             role = (f"{p['role']}, posición deducida" if p.get("role_inferred") else p["role"]) or "rol desconocido"
             dmg = f", daño {p['damage'].upper()}" if p["damage"] else ""
-            return f"- {p['champion']} ({role}{dmg}; {p['rank']})"
+            extra = details(p)
+            return f"- {p['champion']} ({role}{dmg}; {p['rank']}{'; ' + extra if extra else ''})"
 
         me = ctx["me"]
+        my_extra = details(me)
         parts = [
             f"Parche {ctx['patch']}. Fase: {'Pantalla de carga' if ctx['phase'] == 'in_game' else 'Selección de campeones'}.",
             f"TÚ: {me['champion']} en {me['role'] or 'rol desconocido'}"
-            f"{', daño ' + me['damage'].upper() if me['damage'] else ''} ({me['rank']}).",
+            f"{', daño ' + me['damage'].upper() if me['damage'] else ''} ({me['rank']}{'; ' + my_extra if my_extra else ''}).",
             "",
             "Tus aliados:",
             *([line(p) for p in ctx["allies"]] or ["- (todavía sin elegir)"]),
@@ -453,17 +791,37 @@ class GamePlanService:
         if b:
             parts += ["", f"Probabilidad estimada de victoria de tu equipo: {b['ally_win_prob']}%. "
                           f"Daño aliado: {b['ally_damage']}. Daño rival: {b['enemy_damage']}."]
+        split = damage_split(ctx["enemies"])
+        if any(split.values()):
+            names = lambda key: f" ({', '.join(split[key])})" if split[key] else ""
+            parts += ["", f"Tipo de daño de los rivales: {len(split['ad'])} AD{names('ad')}, {len(split['ap'])} AP{names('ap')}, "
+                          f"{len(split['tank'])} tanques{names('tank')}."]
         if ctx.get("draft_verdict"):
             parts += ["", ctx["draft_verdict"]]
+        kits = ctx.get("kits") or {}
+        kit_lines = [GamePlanService.kit_line(name, kits[name]) for name in kits]
+        if any(kit_lines):
+            parts += ["", f"Habilidades de cada campeón en el parche {ctx['patch']} (resumen de Data Dragon, en inglés; "
+                          "CD = enfriamiento por nivel de la habilidad):", *[l for l in kit_lines if l]]
         base = ctx.get("base_build") or {}
         if base.get("core"):
             parts += ["", f"Build base de Lolalytics para {me['champion']}: inicio {', '.join(base.get('starting') or []) or '-'}; "
                           f"core en orden de compra {', '.join(base['core'])}"
                           + (f"; situacionales habituales {', '.join(base['situational'])}" if base.get("situational") else "")
                           + (f"; habilidades {' > '.join(base['skills'])}" if base.get("skills") else "") + "."]
+        stat = lambda i: f"{i['name']} ({i['pick']:g}%, {i['wr']:g}% WR)"
+        pool = [i for i in base.get("pool") or [] if i["pick"] >= POOL_MIN_PICK][:POOL_PROMPT_SIZE]
+        if pool:
+            parts += ["", f"Objetos que construye {me['champion']} en tu rol según Lolalytics (% de partidas en que lo "
+                          "compra y % de victorias con él): " + "; ".join(map(stat, pool)) + "."]
+        boots = [i for i in base.get("boots_pool") or [] if i["pick"] >= POOL_MIN_PICK]
+        if boots:
+            parts += [f"Botas que usa: {'; '.join(map(stat, boots))}."]
         catalog = ctx.get("item_catalog") or []
         if catalog:
-            parts += ["", "Catálogo de objetos disponibles en este parche (usa estos nombres exactos):", "; ".join(catalog)]
+            parts += ["", f"Catálogo de objetos del parche que encajan con {me['champion']} (usa estos nombres exactos, "
+                          "sin las marcas entre corchetes: [armadura] y [RM] dicen qué resistencia da cada objeto y "
+                          "[anticuración] si aplica heridas graves):", "; ".join(catalog)]
         starters = ctx.get("starter_catalog") or []
         if starters:
             parts += ["", "Catálogo de inicio (precio en oro; empiezas con 500):",
@@ -533,8 +891,60 @@ class GamePlanService:
         popular = build.get("most_popular") or {}
         items = popular.get("items") or {}
         names = lambda key: [i.get("name") for i in items.get(key) or [] if i.get("name")]
+        dd = get_ddragon()
+        # Todos los objetos finales que construye en este rol (sin botas) y las botas que usa, por popularidad
+        table = lambda key, boots: [i for i in build.get(key) or []
+                                    if dd.item_is_complete(i.get("id")) and dd.item_is_boots(i.get("id")) == boots]
         return {"starting": names("starting"), "core": names("core"), "situational": names("situational")[:6],
-                "skills": self.skill_letters((popular.get("skills") or {}).get("priority"))}
+                "skills": self.skill_letters((popular.get("skills") or {}).get("priority")),
+                "pool": table("item_pool", False), "boots_pool": table("boots_pool", True)}
+
+    @staticmethod
+    def pool_ids(base: Optional[Dict[str, Any]], min_pick: float = POOL_FIT_MIN_PICK) -> set:
+        """IDs de los objetos que construye tu campeón en tu rol según Lolalytics (vacío si no se conoce)."""
+        if not base:
+            return set()
+        dd = get_ddragon()
+        ids = {i["id"] for key in ("pool", "boots_pool") for i in base.get(key) or [] if i.get("pick", 0) >= min_pick}
+        named = [*(base.get("core") or []), *(base.get("situational") or [])]
+        return ids | {i for i in (dd.item_id_by_name(n) for n in named) if i}
+
+    @staticmethod
+    def item_fits(item_id: Any, me: Optional[Dict[str, Any]], pool: Optional[set] = None) -> bool:
+        """
+        Si el objeto encaja con tu campeón. Los que construye en tu rol según Lolalytics, siempre. El resto según
+        sus estadísticas y el tipo de campeón: un tanque o un AP no compra objetos de crítico ni de daño físico puro,
+        un AD no compra objetos de poder de habilidad sin estadísticas de AD, y solo un support compra objetos de
+        support. Sin datos del campeón o del objeto no se descarta nada.
+        """
+        dd = get_ddragon()
+        if pool and item_id in pool:
+            return True
+        me = me or {}
+        role = str(me.get("role") or "").lower()
+        if dd.item_from_quest(item_id):   # objeto de support (las mejoras de World Atlas)
+            return not role or role in SUPPORT_ROLES
+        tags = set(dd.item_tags(item_id))
+        kind = me.get("damage")
+        if not tags or kind not in ("ad", "ap", "tank"):
+            return True
+        if dd.item_is_boots(item_id):
+            if kind == "ad":
+                return "MagicPenetration" not in tags
+            return "AttackSpeed" not in tags
+        physical = tags & {"Damage", "ArmorPenetration", "LifeSteal"}
+        ad_stats = physical | (tags & {"CriticalStrike", "AttackSpeed", "OnHit"})
+        defense = tags & {"Health", "Armor", "SpellBlock"}
+        if kind == "ad":
+            return "SpellDamage" not in tags or bool(ad_stats)
+        if "CriticalStrike" in tags:
+            return False
+        if kind == "ap":
+            return not physical or "SpellDamage" in tags
+        # Tanque: objetos con vida o resistencias, o de utilidad; nada de daño puro
+        if physical and not defense:
+            return False
+        return "SpellDamage" not in tags or bool(defense) or "ManaRegen" in tags
 
     @staticmethod
     def skill_letters(raw: Any) -> Optional[List[str]]:
@@ -546,6 +956,7 @@ class GamePlanService:
     def _resolve_item(name: Any, reason: str = "") -> Optional[Dict[str, Any]]:
         """Objeto real del parche (ID, icono y precio de Data Dragon) a partir del nombre; None si no existe."""
         dd = get_ddragon()
+        name = _strip_marks(name)
         item_id = dd.item_id_by_name(name)
         if not item_id:
             if name:
@@ -584,20 +995,27 @@ class GamePlanService:
                  **({"gold": dd.item_gold(i)} if dd.item_gold(i) else {})} for i, n in counts.items()]
 
     @classmethod
-    def resolve_items(cls, raw: Optional[Dict[str, Any]],
-                      base: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    def resolve_items(cls, raw: Optional[Dict[str, Any]], base: Optional[Dict[str, Any]] = None,
+                      enemies: Optional[List[Dict[str, Any]]] = None,
+                      me: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """
         Convierte la build que devolvió la IA en objetos reales del parche (ID, icono y precio de Data Dragon).
-        Los nombres que no existen se descartan: así nunca se muestra un objeto inventado. Si el inicio o las
-        habilidades no son válidos se usan los de Lolalytics (base), marcados con "from_base".
+        Se descartan los nombres que no existen (nunca se muestra un objeto inventado), los objetos que no encajan
+        con tu campeón (crítico en un tanque...), una segunda anticuración y un segundo objeto de support. Si el
+        inicio o las habilidades no son válidos se usan los de Lolalytics (base), marcados con "from_base", y lo
+        que falte de la build completa y de los situacionales se completa con los objetos habituales de Lolalytics.
         Devuelve inicio, core (en orden de compra), botas y "boots_after" (cuántos del core van antes),
-        situacionales y habilidades.
+        situacionales (con el objeto de la build al que reemplazan), otras opciones habituales y habilidades.
         """
         if not isinstance(raw, dict):
             return None
         dd = get_ddragon()
+        pool = cls.pool_ids(base)
+        fits = lambda item_id: cls.item_fits(item_id, me, pool)
+        rejected: List[str] = []
+        new_format = "build_order" in raw
 
-        if "build_order" in raw:
+        if new_format:
             order = [e if isinstance(e, dict) else {"name": e} for e in raw.get("build_order") or []]
             legacy_boots = None
         else:   # respuestas de versiones anteriores: core sin orden ni motivos y las botas aparte
@@ -609,18 +1027,20 @@ class GamePlanService:
             item = cls._resolve_item(entry.get("name"), entry.get("reason", ""))
             if not item or item["id"] in seen:
                 continue
-            if dd.item_is_boots(item["id"]):
+            if not fits(item["id"]):
+                rejected.append(item["name"])
+            elif dd.item_is_boots(item["id"]):
                 if boots is None:
                     boots, boots_after = item, len(core)
                     seen.add(item["id"])
-            elif len(core) < MAX_CORE_ITEMS:
+            elif len(core) < MAX_CORE_ITEMS and not cls._conflicts(item, core, None, (dd.item_from_quest,)):
                 core.append(item)
                 seen.add(item["id"])
         if legacy_boots and boots is None:
             boots = cls._resolve_item(legacy_boots.get("name"), legacy_boots.get("reason", ""))
             if boots:
                 seen.add(boots["id"])
-        if boots is None and "build_order" in raw:
+        if boots is None and new_format:
             # Sin botas válidas en la respuesta: las de Lolalytics, en el lugar en que se suelen comprar
             bought = 0
             for name in (base or {}).get("core") or []:
@@ -631,12 +1051,31 @@ class GamePlanService:
                     break
                 bought += 1 if item else 0
 
-        situational = []
-        for entry in raw.get("situational") or []:
-            item = cls._resolve_item((entry or {}).get("name"), (entry or {}).get("reason", ""))
-            if item and item["id"] not in seen and len(situational) < MAX_SITUATIONAL_ITEMS:
-                seen.add(item["id"])
-                situational.append(item)
+        rule = cls._resist_rule(enemies)
+        if rule and boots:
+            fixed = cls._fix_boots(boots, rule)
+            if fixed is not boots:
+                seen.discard(boots["id"])
+                seen.add(fixed["id"])
+                boots = fixed
+        if new_format:
+            # Build completa: 6 huecos, uno de ellos las botas
+            slots = FULL_BUILD_SLOTS - (1 if boots else 0)
+            for item in core[slots:]:
+                seen.discard(item["id"])
+            del core[slots:]
+            if boots_after is not None:
+                boots_after = min(boots_after, len(core))
+            # Lo que falte, con los más comprados de Lolalytics, sin quitarle a la IA sus situacionales
+            wanted = {i for i in (dd.item_id_by_name(_strip_marks(e.get("name") if isinstance(e, dict) else e))
+                                  for e in raw.get("situational") or []) if i}
+            cls._fill_from_pool(core, slots, seen | wanted, base, me, fits, rule, core, "build")
+            seen.update(i["id"] for i in core)
+
+        situational = cls._resolve_situational(raw.get("situational"), core, boots, seen, fits, rejected)
+        if new_format:
+            cls._fill_from_pool(situational, MIN_SITUATIONAL_ITEMS, seen, base, me, fits, rule,
+                                [*core, *situational], "alternative")
         if not (boots or core or situational):
             return None
 
@@ -655,10 +1094,178 @@ class GamePlanService:
             skills = {"order": " > ".join(base["skills"]), "reason": "", "from_base": True}
 
         items = {"starting": starting, "starting_from_base": starting_from_base, "core": core, "boots": boots,
-                 "boots_after": boots_after, "situational": situational, "skills": skills}
-        if "build_order" in raw:
+                 "boots_after": boots_after, "situational": situational, "skills": skills,
+                 "options": cls._other_options(base, seen, fits, rule, [*core, *situational]) if new_format else []}
+        if new_format:
             cls._mark_changes(items, base)
+        if rule:
+            cls._check_resists(items, rule)
+        cls._check_antiheal(items)
+        if rejected:
+            log.info("Objetos de la IA descartados por no encajar con %s: %s",
+                     (me or {}).get("champion") or "el campeón", ", ".join(rejected))
         return items
+
+    @staticmethod
+    def _item_entry(item_id: int, reason: str = "") -> Dict[str, Any]:
+        """Objeto para la tarjeta: ID, nombre, icono, precio y motivo."""
+        dd = get_ddragon()
+        entry = {"id": item_id, "name": dd.item_name(item_id), "icon": dd.item_icon_url(item_id)}
+        gold = dd.item_gold(item_id)
+        if gold:
+            entry["gold"] = gold
+        if reason:
+            entry["reason"] = reason
+        return entry
+
+    @staticmethod
+    def _conflicts(item: Dict[str, Any], taken: List[Dict[str, Any]], replaced: Optional[Dict[str, Any]],
+                   checks: Optional[tuple] = None) -> bool:
+        """
+        Si el objeto choca con los que ya están: la anticuración no se acumula y solo se lleva un objeto de
+        support. Solo vale si reemplaza justo al objeto con el que chocaría.
+        """
+        dd = get_ddragon()
+        for check in checks or (dd.item_antiheal, dd.item_from_quest):
+            if check(item["id"]):
+                clash = [i for i in taken if check(i["id"])]
+                if clash and not (replaced and len(clash) == 1 and clash[0]["id"] == replaced["id"]):
+                    return True
+        return False
+
+    @classmethod
+    def _resolve_situational(cls, raw: Any, core: List[Dict[str, Any]], boots: Optional[Dict[str, Any]],
+                             seen: set, fits: Callable[[int], bool], rejected: List[str]) -> List[Dict[str, Any]]:
+        """Situacionales de la IA, con "replaces" (el objeto de la build al que reemplazan) si es válido."""
+        dd = get_ddragon()
+        build = [*core, *([boots] if boots else [])]
+        by_name = {_norm(i["name"]): i for i in build}
+        out: List[Dict[str, Any]] = []
+        for entry in raw if isinstance(raw, list) else []:
+            entry = entry if isinstance(entry, dict) else {"name": entry}
+            item = cls._resolve_item(entry.get("name"), entry.get("reason", ""))
+            if not item or item["id"] in seen or len(out) >= MAX_SITUATIONAL_ITEMS:
+                continue
+            if not fits(item["id"]):
+                rejected.append(item["name"])
+                continue
+            # Unas botas solo pueden cambiar a las botas de la build
+            replaced = boots if dd.item_is_boots(item["id"]) else by_name.get(_norm(_strip_marks(entry.get("replaces"))))
+            if cls._conflicts(item, [*build, *out], replaced):
+                log.info("Situacional de la IA descartado (anticuración u objeto de support repetidos): %s", item["name"])
+                continue
+            if replaced:
+                item["replaces"] = replaced["name"]
+            seen.add(item["id"])
+            out.append(item)
+        return out
+
+    @classmethod
+    def _pool_option_ok(cls, entry: Dict[str, Any], seen: set, fits: Callable[[int], bool],
+                        rule: Optional[Dict[str, Any]], taken: List[Dict[str, Any]]) -> bool:
+        """Si un objeto habitual de Lolalytics se puede sumar: popular, sin repetir, sin chocar y que sirva."""
+        dd = get_ddragon()
+        item_id = entry.get("id")
+        if entry.get("pick", 0) < POOL_MIN_PICK or item_id in seen or not fits(item_id):
+            return False
+        if cls._conflicts({"id": item_id}, taken, None):
+            return False
+        return not (rule and dd.item_resists(item_id) == {rule["useless"]})
+
+    @classmethod
+    def _fill_from_pool(cls, target: List[Dict[str, Any]], size: int, seen: set, base: Optional[Dict[str, Any]],
+                        me: Optional[Dict[str, Any]], fits: Callable[[int], bool], rule: Optional[Dict[str, Any]],
+                        taken: List[Dict[str, Any]], kind: str) -> None:
+        """Completa la build o los situacionales hasta «size» con los objetos más comprados de Lolalytics."""
+        champion = (me or {}).get("champion") or "tu campeón"
+        pct = lambda value: f"{value:g}".replace(".", ",")
+        for entry in (base or {}).get("pool") or []:
+            if len(target) >= size:
+                return
+            if not cls._pool_option_ok(entry, seen, fits, rule, taken):
+                continue
+            usage = f"lo compra el {pct(entry['pick'])}% de los {champion} de tu rol ({pct(entry['wr'])}% de victorias)"
+            reason = (f"Habitual en Lolalytics: {usage}." if kind == "build"
+                      else f"Alternativa habitual en Lolalytics: {usage}.")
+            item = {**cls._item_entry(entry["id"], reason), "from_base": True}
+            target.append(item)
+            if taken is not target:
+                taken.append(item)
+            seen.add(entry["id"])
+
+    @classmethod
+    def _other_options(cls, base: Optional[Dict[str, Any]], seen: set, fits: Callable[[int], bool],
+                       rule: Optional[Dict[str, Any]], taken: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Otros objetos que construye tu campeón según Lolalytics y que no están en la build ni en los situacionales."""
+        options = []
+        for entry in (base or {}).get("pool") or []:
+            if len(options) >= MAX_OTHER_OPTIONS:
+                break
+            if cls._pool_option_ok(entry, seen, fits, rule, taken):
+                options.append({**cls._item_entry(entry["id"]), "pick": entry["pick"], "wr": entry["wr"]})
+        return options
+
+    @staticmethod
+    def _check_antiheal(items: Dict[str, Any]) -> None:
+        """La anticuración no se acumula: avisa en el segundo objeto de la build que la da."""
+        dd = get_ddragon()
+        first = None
+        for item in items.get("core") or []:
+            if dd.item_antiheal(item["id"]):
+                if first is None:
+                    first = item
+                elif "warning" not in item:
+                    item["warning"] = f"La anticuración no se acumula: ya la da {first['name']}"
+
+    # Botas con una sola resistencia: las que sirven contra cada tipo de daño
+    RESIST_BOOTS = {"ad": "Plated Steelcaps", "ap": "Mercury's Treads"}
+
+    @staticmethod
+    def _resist_rule(enemies: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+        """
+        Con un rival casi todo de un tipo de daño (3 o más de un tipo y como mucho 1 del otro), qué resistencia casi
+        no sirve ("useless") y cuál sí ("useful"); None si el daño rival es mixto o no se conoce.
+        """
+        if not enemies:
+            return None
+        split = damage_split(enemies)
+        ad, ap = split["ad"], split["ap"]
+        if len(ad) >= 3 and len(ap) <= 1:
+            return {"useless": "mr", "useful": "ad", "threat": "resistencia mágica", "few": ap, "many": ad}
+        if len(ap) >= 3 and len(ad) <= 1:
+            return {"useless": "armor", "useful": "ap", "threat": "armadura", "few": ad, "many": ap}
+        return None
+
+    @classmethod
+    def _fix_boots(cls, boots: Dict[str, Any], rule: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Control que no depende de la IA: contra un rival casi todo de un tipo de daño, unas botas que solo dan la
+        resistencia equivocada se cambian por las que protegen de ese daño (marcadas como corregidas).
+        """
+        dd = get_ddragon()
+        if dd.item_resists(boots["id"]) != {rule["useless"]}:
+            return boots
+        many = rule["many"]
+        better = cls._resolve_item(cls.RESIST_BOOTS[rule["useful"]],
+                                   f"El rival tiene {len(many)} {rule['useful'].upper()} ({', '.join(many)}): "
+                                   "estas botas protegen contra la mayoría de su daño.")
+        if not better or better["id"] == boots["id"]:
+            return boots
+        return {**better, "change": {"kind": "fixed", "of": boots["name"]}}
+
+    @staticmethod
+    def _check_resists(items: Dict[str, Any], rule: Dict[str, Any]) -> None:
+        """
+        Avisa en los objetos que solo dan la resistencia que casi no sirve contra este rival. No se cambian: a
+        veces el campeón escala con ella (como Galio con la resistencia mágica).
+        """
+        dd = get_ddragon()
+        few = rule["few"]
+        few_text = f"solo {len(few)} ({', '.join(few)})" if few else "ninguno"
+        kind = "AP" if rule["useless"] == "mr" else "AD"
+        for item in [*(items.get("core") or []), *(items.get("situational") or [])]:
+            if dd.item_resists(item["id"]) == {rule["useless"]}:
+                item["warning"] = f"Da {rule['threat']} y de los rivales {kind} hay {few_text}"
 
     @classmethod
     def _mark_changes(cls, items: Dict[str, Any], base: Optional[Dict[str, Any]]) -> None:
@@ -673,11 +1280,14 @@ class GamePlanService:
         base_order = [i for i in (dd.item_id_by_name(n) for n in base.get("core") or []) if i]
         base_main = [i for i in base_order if not dd.item_is_boots(i)]
         base_boots = next((i for i in base_order if dd.item_is_boots(i)), None)
-        base_later = {i for i in (dd.item_id_by_name(n) for n in base.get("situational") or []) if i}
+        # Los que también construye a menudo (situacionales de Lolalytics y su lista de objetos) no son «nuevos»
+        base_later = cls.pool_ids(base, POOL_MIN_PICK)
         ai_main = [item["id"] for item in items["core"]]
         dropped = [i for i in base_main if i not in ai_main]
 
         for position, item in enumerate(items["core"]):
+            if item.get("from_base"):
+                continue   # puesto por la app para completar la build: ya lleva su etiqueta de Lolalytics
             if item["id"] in base_main:
                 usual = base_main.index(item["id"])
                 if usual != position:
@@ -688,7 +1298,7 @@ class GamePlanService:
                 item["change"] = {"kind": "new"}   # ni en el core ni entre los siguientes objetos habituales
 
         boots = items.get("boots")
-        if boots and base_boots and not boots.get("from_base"):
+        if boots and base_boots and not boots.get("from_base") and "change" not in boots:
             if boots["id"] != base_boots:
                 boots["change"] = {"kind": "instead", "of": dd.item_name(base_boots)}
             elif items.get("boots_after") is not None:
@@ -709,27 +1319,54 @@ class GamePlanService:
             if usual != skills["order"]:
                 skills["usual"] = usual
 
+    @staticmethod
+    def _kits(champions: List[Any], wait: float) -> Dict[str, Dict[str, Any]]:
+        """
+        Habilidades de los campeones para el prompt. Las que no estaban guardadas se descargan esperando como
+        mucho «wait» segundos: lo que no llegue se sigue descargando en segundo plano y queda para la consulta
+        siguiente. Sin habilidades la consulta sigue igual.
+        """
+        champions = [c for c in champions if _champion_ready(c)]
+        try:
+            dd = get_ddragon()
+            worker = threading.Thread(target=dd.champion_kits, args=(champions,), daemon=True, name="kits")
+            worker.start()
+            worker.join(wait)
+            return dd.champion_kits(champions, fetch=False)
+        except Exception as e:
+            log.warning("No se pudieron cargar las habilidades de los campeones: %s", e)
+            return {}
+
     def _request_plan(self, provider: str, ctx: Dict[str, Any]) -> Dict[str, Any]:
         dd = get_ddragon()
-        ctx = {**ctx, "base_build": self._base_build(ctx),
-               "item_catalog": [i["name"] for i in dd.completed_items()],
-               "starter_catalog": dd.starter_items()}
+        players = [ctx["me"], *ctx["allies"], *ctx["enemies"]]
+        base = self._base_build(ctx)
+        pool = self.pool_ids(base)
+        ctx = {**ctx, "base_build": base,
+               # Solo los objetos que encajan con tu campeón (nada de crítico para un tanque), con sus marcas
+               "item_catalog": [i["name"] + item_marks(i["id"]) for i in dd.completed_items()
+                                if self.item_fits(i["id"], ctx["me"], pool)],
+               "starter_catalog": dd.starter_items(),
+               "kits": self._kits([p["champion"] for p in players], KIT_WAIT_SECONDS["plan"])}
         label = f"estrategia ({ctx['me']['champion']}, {ctx['phase']})"
-        if provider == "gemini":
-            models = list(dict.fromkeys([self.model_for("gemini"), GEMINI_FALLBACK_MODEL]))
-            text, model = self._call_gemini(SYSTEM_PROMPT, self.format_prompt(ctx), PLAN_SCHEMA, models, label)
-        else:
-            text, model = self._call_claude(SYSTEM_PROMPT, self.format_prompt(ctx), PLAN_SCHEMA, label)
+        started = time.time()
+        text, model = self._call_ai(provider, "plan", SYSTEM_PROMPT, self.format_prompt(ctx), PLAN_SCHEMA, label)
         data = json.loads(text)
         plan = [item for item in data["plan"] if item.get("kind") in PLAN_KINDS and item.get("text")]
         if not plan:
             raise ValueError("plan vacío")
-        return {"status": "ok", "headline": data.get("headline", ""), "plan": plan, "model": model,
-                "items": self.resolve_items(data.get("items"), ctx.get("base_build")),
+        elapsed = round(time.time() - started, 1)
+        log.info("Estrategia de la IA en %ss con %s", elapsed, model)
+        headline = data.get("headline", "")
+        self._record("plan", provider, model, champion=ctx["me"]["champion"], role=ctx["me"]["role"],
+                     phase=ctx["phase"], headline=headline, elapsed=elapsed)
+        return {"status": "ok", "headline": headline, "plan": plan, "model": model,
+                "items": self.resolve_items(data.get("items"), base, ctx["enemies"], ctx["me"]),
                 "summary": self.clean_summary(data.get("summary")),
                 "timeline": self.clean_timeline(data.get("timeline")),
                 "power": self.clean_power(data.get("power")),
-                "provider": PROVIDER_NAMES[provider], "phase": ctx["phase"], "generated_at": time.time()}
+                "provider": PROVIDER_NAMES[provider], "phase": ctx["phase"], "elapsed": elapsed,
+                "generated_at": time.time()}
 
     # Las partes de la vista nueva son opcionales: si faltan o vienen mal, la interfaz usa la vista clásica
 
@@ -765,21 +1402,93 @@ class GamePlanService:
                 return None
         return out
 
-    def _call_claude(self, system: str, prompt: str, schema: Dict[str, Any], label: str):
-        model = self.model_for("claude")
-        effort = get_setting("claude_effort") or DEFAULT_EFFORT
-        log.info("Pidiendo %s a %s", label, model)
+    @staticmethod
+    def effort_for(task: str, provider: str) -> str:
+        """
+        Cuánto razona la IA en esta consulta: el nivel de la tarea (TASK_EFFORT), salvo que config.json fije
+        uno para todas («claude_effort» con Claude, «gemini_thinking» con Gemini).
+        """
+        fixed = get_setting("claude_effort" if provider == "claude" else "gemini_thinking")
+        return str(fixed).strip().lower() if fixed else TASK_EFFORT.get(task, "low")
+
+    def _call_ai(self, provider: str, task: str, system: str, prompt: str, schema: Dict[str, Any], label: str):
+        """Consulta al proveedor elegido. Devuelve (texto JSON, modelo que respondió)."""
+        if provider == "gemini":
+            return self._call_gemini(system, prompt, schema, label, task)
+        return self._call_claude(system, prompt, schema, label, task)
+
+    @staticmethod
+    def claude_thinking(task: str, model: str, effort: str) -> Optional[Dict[str, str]]:
+        """
+        El «thinking» que apaga el razonamiento en esta consulta (TASK_THINKING_OFF), o None para dejar el
+        adaptativo, que los modelos actuales traen activado y regula «effort».
+        """
+        if task not in TASK_THINKING_OFF or effort not in THINKING_OFF_EFFORTS:
+            return None
+        return CLAUDE_THINKING_OFF.get(model)
+
+    @staticmethod
+    def _hedged(send: Callable[[], Any], hedge_after: Optional[float], label: str) -> Any:
+        """
+        Llama a send() y, si no respondió en hedge_after segundos, lanza un segundo intento igual en paralelo:
+        devuelve el primero que responda bien. Un error rápido (key inválida, petición rechazada) se devuelve
+        sin segundo intento. El intento que pierde termina en segundo plano y su respuesta se descarta.
+        """
+        if not hedge_after:
+            return send()
+        results: "queue.Queue[Any]" = queue.Queue()
+
+        def attempt() -> None:
+            try:
+                results.put((True, send()))
+            except Exception as e:
+                results.put((False, e))
+
+        threading.Thread(target=attempt, daemon=True, name=f"ia-{label}-1").start()
         try:
-            response = self._get_client("claude").beta.messages.create(
-                model=model,
-                max_tokens=16000,
-                system=system,
-                messages=[{"role": "user", "content": prompt}],
-                output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
-                # Si el modelo rechaza la petición, la API la reintenta con otro modelo dentro de la misma llamada
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-            )
+            ok, value = results.get(timeout=hedge_after)
+        except queue.Empty:
+            log.info("La IA tarda más de %s s con los %s: segundo intento en paralelo", hedge_after, label)
+            threading.Thread(target=attempt, daemon=True, name=f"ia-{label}-2").start()
+            ok, value = results.get()
+            if not ok:
+                ok, value = results.get()   # falló uno de los dos: vale lo que responda el otro
+        if ok:
+            return value
+        raise value
+
+    def _call_claude(self, system: str, prompt: str, schema: Dict[str, Any], label: str, task: str = "plan"):
+        model = self.model_for("claude")
+        effort = self.effort_for(task, "claude")
+        thinking = self.claude_thinking(task, model, effort)
+        log.info("Pidiendo %s a %s (esfuerzo %s%s)", label, model, effort, ", sin razonamiento" if thinking else "")
+        request: Dict[str, Any] = {
+            "model": model,
+            "max_tokens": 16000,
+            "system": system,
+            "messages": [{"role": "user", "content": prompt}],
+            "output_config": {"effort": effort, "format": {"type": "json_schema", "schema": schema}},
+        }
+        if thinking:
+            request["thinking"] = thinking
+        if model in CLAUDE_FALLBACK_MODELS:
+            # Si el modelo rechaza la petición, la API la reintenta con otro modelo dentro de la misma llamada.
+            # Haiku no tiene modelo de respaldo: a él no se le pide.
+            request.update(betas=[CLAUDE_FALLBACK_BETA], fallbacks="default")
+        client = self._get_client("claude")
+
+        def send() -> Any:
+            try:
+                return client.beta.messages.create(**request)
+            except anthropic.BadRequestError as e:
+                # Si el modelo deja de admitir que se apague el razonamiento, se pide con el suyo por defecto
+                if "thinking" not in request or "thinking" not in str(e.message).lower():
+                    raise
+                log.warning("%s no admite %s (%s): se pide con su razonamiento", model, request["thinking"], e.message)
+                return client.beta.messages.create(**{k: v for k, v in request.items() if k != "thinking"})
+
+        try:
+            response = self._hedged(send, TASK_HEDGE_SECONDS.get(task), label)
         except anthropic.AuthenticationError:
             raise PlanError("La API key de Anthropic no es válida.")
         except anthropic.PermissionDeniedError:
@@ -792,54 +1501,103 @@ class GamePlanService:
         except anthropic.APIConnectionError:
             raise PlanError("No se pudo conectar con la API de Anthropic.")
 
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            # Los tokens de salida incluyen el razonamiento: dicen si una respuesta lenta fue por pensar de más
+            log.info("Respuesta de %s: %s tokens de entrada y %s de salida", label,
+                     getattr(usage, "input_tokens", "?"), getattr(usage, "output_tokens", "?"))
         if response.stop_reason == "refusal":
             raise PlanError("Claude no pudo generar la estrategia para esta partida.")
         if response.stop_reason == "max_tokens":
             raise PlanError("La estrategia quedó incompleta. Vuelve a intentarlo.")
         return next(b.text for b in response.content if b.type == "text"), response.model
 
-    def _call_gemini(self, system: str, prompt: str, schema: Dict[str, Any], models: List[str], label: str):
-        overloaded = rate_limited = False
-        for model in models:
-            log.info("Pidiendo %s a %s", label, model)
-            try:
-                response = self._get_client("gemini").models.generate_content(
-                    model=model,
-                    contents=prompt,
-                    config=genai_types.GenerateContentConfig(
-                        system_instruction=system,
-                        response_mime_type="application/json",
-                        response_json_schema=schema,
-                        max_output_tokens=8192,
-                    ),
-                )
-            except genai_errors.APIError as e:
-                log.error("Error de la API de Gemini con %s (%s): %s", model, e.code, e)
-                if e.code in GEMINI_RETRY_CODES:
+    def gemini_models(self) -> List[str]:
+        """El modelo elegido y uno de respaldo (el otro de los dos gratuitos) por si está saturado o sin cuota."""
+        primary = self.model_for("gemini")
+        backup = next(m for m in (GEMINI_FALLBACK_MODEL, DEFAULT_GEMINI_MODEL) if m != primary)
+        return [primary, backup]
+
+    @staticmethod
+    def gemini_thinking(model: str, level: str) -> str:
+        """
+        Nivel de razonamiento que admite el modelo: Flash-Lite acepta de «minimal» a «high»; 3.8 Flash empieza
+        en «low». Los niveles de Claude por encima de «high» se quedan en «high».
+        """
+        level = (level or "low").lower()
+        if level in ("xhigh", "max"):
+            level = "high"
+        if level == "minimal" and "flash-lite" not in model:
+            level = "low"
+        return level if level in ("minimal", "low", "medium", "high") else "low"
+
+    def _gemini_generate(self, model: str, system: str, prompt: str, schema: Dict[str, Any], thinking: str):
+        def config(level: Optional[str]) -> Any:
+            return genai_types.GenerateContentConfig(
+                system_instruction=system,
+                response_mime_type="application/json",
+                response_json_schema=schema,
+                max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS,
+                **({"thinking_config": genai_types.ThinkingConfig(thinking_level=level)} if level else {}),
+            )
+
+        client = self._get_client("gemini")
+        try:
+            return client.models.generate_content(model=model, contents=prompt, config=config(thinking))
+        except genai_errors.APIError as e:
+            # Un modelo puesto a mano puede no admitir ese nivel: se pide con el razonamiento por defecto
+            if not (e.code == 400 and "think" in str(e).lower()):
+                raise
+            log.warning("%s no admite el nivel de razonamiento %s (%s): se pide sin él", model, thinking, e)
+            return client.models.generate_content(model=model, contents=prompt, config=config(None))
+
+    def _call_gemini(self, system: str, prompt: str, schema: Dict[str, Any], label: str, task: str = "plan"):
+        level = self.effort_for(task, "gemini")
+        models = self.gemini_models()
+        started = time.time()
+        no_quota: set = set()
+        for attempt in (1, 2):
+            overloaded = False
+            for model in [m for m in models if m not in no_quota]:
+                thinking = self.gemini_thinking(model, level)
+                log.info("Pidiendo %s a %s (razonamiento %s)", label, model, thinking)
+                try:
+                    response = self._gemini_generate(model, system, prompt, schema, thinking)
+                except genai_errors.APIError as e:
+                    log.error("Error de la API de Gemini con %s (%s): %s", model, e.code, e)
+                    if e.code in GEMINI_RETRY_CODES:
+                        overloaded = True
+                        continue  # saturado: probar el modelo siguiente
+                    if e.code in (400, 401, 403) and "key" in str(e).lower():
+                        raise PlanError("La API key de Gemini no es válida o no tiene permiso para usar la API.")
+                    if e.code == 404:
+                        raise PlanError(f"El modelo {model} no existe o no está disponible para tu API key.")
+                    if e.code == 429:
+                        no_quota.add(model)
+                        continue  # sin cuota en este modelo: cada modelo tiene su propio límite
+                    raise PlanError(f"La API de Gemini devolvió un error ({e.code}).")
+                except Exception as e:  # timeout o error de red del cliente HTTP de google-genai
+                    log.error("No se pudo contactar con la API de Gemini (%s): %s", model, e)
                     overloaded = True
-                    continue  # saturado: probar el modelo siguiente
-                if e.code in (400, 401, 403) and "key" in str(e).lower():
-                    raise PlanError("La API key de Gemini no es válida o no tiene permiso para usar la API.")
-                if e.code == 404:
-                    raise PlanError(f"El modelo {model} no existe o no está disponible para tu API key.")
-                if e.code == 429:
-                    rate_limited = True
-                    continue  # sin cuota en este modelo: cada modelo tiene su propio límite
-                raise PlanError(f"La API de Gemini devolvió un error ({e.code}).")
-            except Exception as e:  # timeout o error de red del cliente HTTP de google-genai
-                log.error("No se pudo contactar con la API de Gemini (%s): %s", model, e)
-                overloaded = True
+                    continue
+
+                text = response.text
+                if not text:
+                    raise PlanError("Gemini no devolvió ninguna respuesta para esta partida.")
+                return text, model
+
+            if not overloaded:
+                break
+            # Las saturaciones suelen durar segundos: otra vuelta si todavía llega a tiempo
+            elapsed = time.time() - started
+            if attempt == 1 and elapsed + GEMINI_RETRY_WAIT_SECONDS <= TASK_RETRY_SECONDS.get(task, 0):
+                log.info("Gemini saturado; nueva vuelta en %s s", GEMINI_RETRY_WAIT_SECONDS)
+                time.sleep(GEMINI_RETRY_WAIT_SECONDS)
                 continue
-
-            text = response.text
-            if not text:
-                raise PlanError("Gemini no devolvió ninguna estrategia para esta partida.")
-            return text, model
-
-        if rate_limited and not overloaded:
-            raise PlanError("Límite de uso gratuito de Gemini alcanzado (por minuto o por día). Prueba más tarde.")
-        if overloaded:
             raise PlanError("Gemini está saturado o no responde ahora mismo. Pulsa «Reintentar» en un momento.")
+
+        if no_quota:
+            raise PlanError("Límite de uso gratuito de Gemini alcanzado (por minuto o por día). Prueba más tarde.")
         raise PlanError("No se pudo contactar con la API de Gemini.")
 
     # ------------------------------------------------------------- picks
@@ -860,11 +1618,7 @@ class GamePlanService:
         prompt = self.format_picks_prompt(advice)
         started = time.time()
         try:
-            if provider == "gemini":
-                models = list(dict.fromkeys([self.model_for("gemini"), GEMINI_FALLBACK_MODEL]))
-                text, model = self._call_gemini(PICKS_SYSTEM_PROMPT, prompt, PICKS_SCHEMA, models, "picks")
-            else:
-                text, model = self._call_claude(PICKS_SYSTEM_PROMPT, prompt, PICKS_SCHEMA, "picks")
+            text, model = self._call_ai(provider, "picks", PICKS_SYSTEM_PROMPT, prompt, PICKS_SCHEMA, "picks")
             data = json.loads(text)
         except PlanError as e:
             return {"status": "error", "message": str(e)}
@@ -887,6 +1641,10 @@ class GamePlanService:
                 if best.get("champion") in candidates else None)   # nada fuera de las listas
         elapsed = round(time.time() - started, 1)
         log.info("Picks de la IA en %ss con %s", elapsed, model)
+        self._record("picks", provider, model, role=advice.get("my_role"),
+                     suggestion=best["champion"] if best else None,
+                     lane_opponent=(advice.get("lane_opponent") or {}).get("champion"),
+                     headline=data.get("summary", ""), elapsed=elapsed)
         return {"status": "ok", "best": best, "summary": data.get("summary", ""), "meta": valid(data.get("meta")),
                 "pool": valid(data.get("pool")), "model": model, "provider": PROVIDER_NAMES[provider],
                 "draft_key": advice.get("draft_key"), "elapsed": elapsed, "generated_at": time.time()}
@@ -897,7 +1655,13 @@ class GamePlanService:
             out = []
             for c in (items or [])[:PICKS_PROMPT_LIST_SIZE]:
                 wr = f"{c['winrate']}% WR en el rol" if c.get("winrate") is not None else "sin datos en el rol"
-                out.append(f"- {c['champion']} ({wr}; {', '.join(c.get('reasons') or []) or 'sin notas'})")
+                line = f"- {c['champion']} ({wr}; {', '.join(c.get('reasons') or []) or 'sin notas'})"
+                matchup = c.get("matchup") or {}
+                if len(matchup.get("patches") or []) > 1:
+                    per = ", ".join(f"{p['patch']}: {round(p['winrate'], 1)}% en {p['games']} partidas"
+                                    for p in matchup["patches"])
+                    line += f" [vs {matchup.get('opponent')} por parche: {per}]"
+                out.append(line)
             return out or ["- (ninguno)"]
 
         needs = [label for key, label in (("ap", "daño AP"), ("ad", "daño AD"), ("tank", "frontline")) if (advice.get("needs") or {}).get(key)]
@@ -908,9 +1672,13 @@ class GamePlanService:
         else:
             lane_line = "Mi rival de línea aún no eligió: elijo a ciegas y me pueden counterear."
             lane_title = "Picks más seguros a ciegas (los que menos se pueden counterear):"
+        patches = advice.get("data_patches") or []
+        data_lines = [f"Matchups combinando los parches {', '.join(patches)} (el actual es {patches[0]}; "
+                      "con pocas partidas del actual pesan más los anteriores)."] if len(patches) > 1 else []
         return "\n".join([
             f"Mi rol: {advice.get('role_name') or advice.get('my_role')}.",
             lane_line,
+            *data_lines,
             f"Mi equipo ya eligió: {', '.join(advice.get('allies_picked') or []) or 'nadie'}.",
             f"El rival ya eligió: {', '.join(advice.get('enemies') or []) or 'nadie'}.",
             f"Baneados: {', '.join(advice.get('bans') or []) or 'ninguno'}.",
@@ -937,14 +1705,13 @@ class GamePlanService:
         provider = self.provider()
         if not provider:
             return {"status": "not_configured", "message": "Configura la IA con el botón «🧠 IA»."}
-        prompt = self.format_draft_prompt(verdict, base_runes)
         started = time.time()
+        # Las habilidades que se descarguen aquí quedan guardadas para la estrategia de la pantalla de carga
+        kits = self._kits(self.draft_champions(verdict), KIT_WAIT_SECONDS["draft"])
+        prompt = self.format_draft_prompt(verdict, base_runes, kits)
         try:
-            if provider == "gemini":
-                models = list(dict.fromkeys([self.model_for("gemini"), GEMINI_FALLBACK_MODEL]))
-                text, model = self._call_gemini(DRAFT_SYSTEM_PROMPT, prompt, DRAFT_SCHEMA, models, "veredicto del draft")
-            else:
-                text, model = self._call_claude(DRAFT_SYSTEM_PROMPT, prompt, DRAFT_SCHEMA, "veredicto del draft")
+            text, model = self._call_ai(provider, "draft", DRAFT_SYSTEM_PROMPT, prompt, DRAFT_SCHEMA,
+                                        "veredicto del draft")
             data = json.loads(text)
         except PlanError as e:
             return {"status": "error", "message": str(e)}
@@ -960,6 +1727,9 @@ class GamePlanService:
                 lanes[name] = entry["note"]
         elapsed = round(time.time() - started, 1)
         log.info("Veredicto del draft de la IA en %ss con %s", elapsed, model)
+        mine = next((l for l in verdict.get("lanes") or [] if l.get("is_me")), {})
+        self._record("draft", provider, model, champion=mine.get("ally"), role=verdict.get("my_lane"),
+                     verdict=verdict.get("label"), headline=str(data.get("headline") or ""), elapsed=elapsed)
         return {"status": "ok", **{k: str(data.get(k) or "") for k in
                                    ("headline", "win_condition", "power_curve", "synergies", "danger")},
                 "lanes": lanes, "runes": self.resolve_runes(data.get("runes"), base_runes),
@@ -1039,13 +1809,22 @@ class GamePlanService:
         }
 
     @staticmethod
-    def format_draft_prompt(verdict: Dict[str, Any], base_runes: Optional[Dict[str, Any]] = None) -> str:
+    def draft_champions(verdict: Dict[str, Any]) -> List[str]:
+        """Campeones del draft, primero los de mi equipo (los de las líneas emparejadas del veredicto)."""
+        lanes = verdict.get("lanes") or []
+        return [l["ally"] for l in lanes if l.get("ally")] + [l["enemy"] for l in lanes if l.get("enemy")]
+
+    @staticmethod
+    def format_draft_prompt(verdict: Dict[str, Any], base_runes: Optional[Dict[str, Any]] = None,
+                            kits: Optional[Dict[str, Dict[str, Any]]] = None) -> str:
         def lane(l: Dict[str, Any]) -> str:
             wr = f"{l['winrate']}% para mi equipo en {l['games']} partidas" if l.get("winrate") is not None else "sin datos suficientes"
             note = " (posición rival deducida)" if l.get("enemy_inferred") else ""
             me = " <- MI LÍNEA" if l.get("is_me") else ""
             return f"- {l['lane_name']}: {l['ally']} vs {l['enemy']}{note}: {wr}, {l['label'].lower()}{me}"
 
+        ults = [GamePlanService.kit_line(name, kit, ult_only=True) for name, kit in (kits or {}).items()]
+        ults = [u for u in ults if u]
         return "\n".join([
             f"Veredicto estadístico: {verdict.get('label')} ({verdict.get('score'):+} puntos para mi equipo).",
             "",
@@ -1055,6 +1834,7 @@ class GamePlanService:
             f"Composición de mi equipo: {(verdict.get('allies_comp') or {}).get('summary', '-')}.",
             f"Composición rival: {(verdict.get('enemies_comp') or {}).get('summary', '-')}.",
             *[f"- {a['text']}" for a in verdict.get("alerts") or []],
+            *(["", "Definitivas de cada campeón en el parche actual (Data Dragon, en inglés):", *ults] if ults else []),
             *GamePlanService._runes_prompt(base_runes),
         ])
 

@@ -8,6 +8,8 @@ Calcula en local, al instante, tres listas de campeones que puedes elegir ahora 
   los picks más seguros a ciegas (los que menos se pueden counterear).
 - "pool": tus campeones (maestría), con esos mismos criterios más tu experiencia con ellos.
 Cada candidato trae el desglose de su puntuación y "best" es la mejor opción de las tres listas.
+Los winrates de matchups combinan el parche actual con los dos anteriores (matchup_patches.py): al salir
+un parche no mandan unas pocas partidas, y cada matchup trae lo de cada parche para compararlos.
 La IA (game_plan.GamePlanService.suggest_picks) solo afina y explica a partir de estas listas, así que
 siempre hay una recomendación aunque la IA tarde o no esté configurada.
 """
@@ -20,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ddragon import get_ddragon
+from matchup_patches import flip
 from positions import infer_team_positions
 from roles import normalize_lane
 
@@ -30,6 +33,8 @@ POOL_CANDIDATES = 20        # campeones con más maestría que se consideran
 LIST_SIZE = 10              # por lista (la interfaz muestra 5 y el resto con «Ver más»)
 MIN_MATCHUP_GAMES = 50      # por debajo, el winrate de un matchup es ruido
 MATCHUP_PRIOR_GAMES = 300   # con pocas partidas, el winrate de un matchup se acerca al del campeón
+GOOD_MATCHUP = 51.5         # winrate de un matchup a partir del cual se dice que lo gana...
+BAD_MATCHUP = 48.5          # ...y hasta el que se dice que es flojo (entre medias, parejo)
 LANE_MATCHUP_WEIGHT = 1.5   # tu rival de línea pesa más que la fuerza general en el meta
 MIN_LANE_PICKRATE = 0.3     # % de pick mínimo en tu línea para dar a un rival por tu rival de línea
 COUNTER_MIN_GAMES = 100     # partidas mínimas para listar a alguien como counter de tu rival
@@ -175,7 +180,8 @@ def score_candidate(name: str, meta: Optional[Dict[str, Any]], matchup: Optional
                     history: Optional[Dict[str, int]] = None, blind: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     Puntuación de un candidato, sus motivos y el desglose ("breakdown": meta, matchup, blind, team, you).
-    matchup: {"opponent": tu rival de línea, "winrate": winrate DEL CANDIDATO contra él, "games": n} o None.
+    matchup: {"opponent": tu rival de línea, "winrate": winrate DEL CANDIDATO contra él (combinando parches),
+              "games": n, "patches": [{"patch", "winrate", "games"}], "change": {"patch", "points"} o None} o None.
     blind: resultado de blind_risk (solo si aún no sabes contra quién juegas) o None.
     """
     dd = get_ddragon()
@@ -204,11 +210,23 @@ def score_candidate(name: str, meta: Optional[Dict[str, Any]], matchup: Optional
 
     # Tu rival de línea: el winrate del matchup (acercado al del campeón si hay pocas partidas) frente al suyo
     lane_wr = None
+    detail = None
     if matchup and matchup.get("games", 0) >= MIN_MATCHUP_GAMES:
         wr, opponent = round(matchup["winrate"], 1), matchup["opponent"]
         lane_wr = shrink_winrate(wr, matchup["games"], base)
         parts["matchup"] = (lane_wr - base) * LANE_MATCHUP_WEIGHT
-        reasons.append(f"{wr}% vs {opponent}" if wr >= 50 else f"flojo vs {opponent} ({wr}%)")
+        if wr >= GOOD_MATCHUP:
+            reasons.append(f"{wr}% vs {opponent}")
+        elif wr <= BAD_MATCHUP:
+            reasons.append(f"flojo vs {opponent} ({wr}%)")
+        else:
+            reasons.append(f"parejo vs {opponent} ({wr}%)")
+        change = matchup.get("change")
+        if change:   # en el parche actual le va claramente distinto que en los anteriores
+            reasons.append(f"{'↑ mejor' if change['points'] > 0 else '↓ peor'} en {change['patch']} "
+                           f"({change['points']:+.1f})")
+        detail = {"opponent": opponent, "winrate": wr, "games": matchup["games"],
+                  "patches": matchup.get("patches") or [], "change": change}
 
     # A ciegas: lo que pierdes si el rival te elige un counter
     if blind:
@@ -264,8 +282,26 @@ def score_candidate(name: str, meta: Optional[Dict[str, Any]], matchup: Optional
         "history": history if history and history.get("games") else None,
         "breakdown": {k: round(v, 1) for k, v in parts.items() if abs(v) >= 0.05},
         "lane_wr": round(lane_wr, 1) if lane_wr is not None else None,
+        # El matchup contra tu rival de línea con lo de cada parche (para comparar en la tarjeta y la IA)
+        "matchup": detail,
         "blind_risk": blind["risk"] if blind and not blind.get("estimated") else None,
     }
+
+
+def _patch_key(patch: str) -> Tuple[int, ...]:
+    try:
+        return tuple(int(part) for part in str(patch).split("."))
+    except ValueError:
+        return (0,)
+
+
+def patches_in(pages: List[Dict[str, Dict[str, Any]]]) -> List[str]:
+    """Parches con datos en estas páginas de matchups (rival -> datos), del más nuevo al más viejo."""
+    seen = set()
+    for page in pages:
+        for data in (page or {}).values():
+            seen.update(p["patch"] for p in data.get("patches") or [] if p.get("patch"))
+    return sorted(seen, key=_patch_key, reverse=True)
 
 
 def find_lane_opponent(enemy_names: List[str], role: str,
@@ -462,14 +498,15 @@ class PickAdvisor:
 
     def _counters(self, champion: str, lane: Optional[str]) -> Dict[str, Dict[str, Any]]:
         """
-        Matchups de un campeón en una línea (Lolalytics, cacheado): rival -> {"winrate" del campeón, "games"}.
+        Matchups de un campeón en una línea combinando el parche actual con los anteriores (Lolalytics,
+        cacheado): rival -> {"winrate" del campeón, "games", "patches", "change"}.
         {} si no hay datos; un fallo no se reintenta en unos minutos (el asesor se consulta cada pocos segundos).
         """
         key = (champion, lane)
         if time.time() - self._failed.get(key, 0) < FAILED_FETCH_TTL:
             return {}
         try:
-            return self.lolalytics.get_champion_counters(champion, lane).get("matchups") or {}
+            return self.lolalytics.get_champion_matchups(champion, lane).get("matchups") or {}
         except Exception as e:
             self._failed[key] = time.time()
             log.warning("Sin counters de %s (%s): %s", champion, lane or "general", e)
@@ -481,7 +518,7 @@ class PickAdvisor:
         en segundo plano. El asesor se consulta cada pocos segundos, así que los datos aparecen enseguida
         sin bloquear la tarjeta (y sin ráfagas de descargas, que Lolalytics frena).
         """
-        peek = getattr(self.lolalytics, "cached_champion_counters", None)
+        peek = getattr(self.lolalytics, "cached_champion_matchups", None)
         if peek is None:
             return self._counters(champion, lane)   # cliente sin caché consultable: descarga directa
         cached = peek(champion, lane)
@@ -519,11 +556,11 @@ class PickAdvisor:
                  for lane, t in tiers.items()}
         return lambda champion, lane: rates.get(lane, {}).get(champion, 0.0)
 
-    def _blind_risks(self, names: List[str], role: str, meta_by_name: Dict[str, Any],
-                     common: set) -> Tuple[Dict[str, Optional[Dict[str, Any]]], bool]:
+    def _blind_risks(self, names: List[str], role: str, meta_by_name: Dict[str, Any], common: set,
+                     pages: Optional[List[Dict[str, Any]]] = None) -> Tuple[Dict[str, Optional[Dict[str, Any]]], bool]:
         """
         Riesgo a ciegas de cada candidato (su página de counters en tu línea) y si faltan páginas
-        que todavía se están descargando.
+        que todavía se están descargando. pages: si se pasa, se le añaden las páginas usadas.
         """
         risks, pending = {}, False
         for name in names:
@@ -531,6 +568,8 @@ class PickAdvisor:
             if page is None:
                 pending = True
                 continue
+            if pages is not None:
+                pages.append(page)
             meta = meta_by_name.get(name) or {}
             base = meta.get("winrate")
             if base is None:   # sin datos en el tier list: su winrate medio en los matchups de la página
@@ -571,9 +610,11 @@ class PickAdvisor:
             data = opponent_page.get(name)
             if not lane_opponent or not data:
                 return None
-            # La página es la del rival: su winrate contra ti; el tuyo es el complemento
-            return {"opponent": lane_opponent["champion"], "winrate": round(100.0 - data["winrate"], 1),
-                    "games": data.get("games", 0)}
+            # La página es la del rival: su winrate contra ti; el tuyo es el complemento (también por parche)
+            mine = flip(data)
+            return {"opponent": lane_opponent["champion"], "winrate": mine["winrate"],
+                    "games": mine.get("games", 0), "patches": mine.get("patches") or [],
+                    "change": mine.get("change")}
 
         def build(name: str, cid: int, use_mastery: bool, blind: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             entry = score_candidate(name, meta_by_name.get(name), lane_matchup(name), needs,
@@ -601,6 +642,7 @@ class PickAdvisor:
 
         meta_list, pool_list = ranked(meta_ids, False), ranked(pool_ids, True)
 
+        used_pages = [opponent_page]   # páginas de matchups usadas (para decir de qué parches son los datos)
         if lane_opponent:
             # Counters de tu rival: los que mejor le ganan en tu línea (y puedes elegir)
             lane_mode, lane_list = "counter", []
@@ -617,7 +659,7 @@ class PickAdvisor:
                       if (c.get("pickrate") or 0) >= COMMON_PICKRATE and c["name"] not in taken_names}
             names = list(dict.fromkeys([e["champion"] for e in meta_list[:BLIND_META_CANDIDATES]] +
                                        [e["champion"] for e in pool_list[:BLIND_POOL_CANDIDATES]]))
-            risks, lane_pending = self._blind_risks(names, role, meta_by_name, common)
+            risks, lane_pending = self._blind_risks(names, role, meta_by_name, common, used_pages)
             # Los que aún no tienen datos (o quedan fuera de los mejores) cargan con un riesgo típico:
             # así no salen favorecidos solo por faltar su página
             known = sorted(r["risk"] for r in risks.values() if r)
@@ -657,6 +699,8 @@ class PickAdvisor:
             "lane_opponent": lane_opponent,
             "lane_mode": lane_mode,
             "lane_pending": lane_pending,   # aún se descargan datos de la tercera columna
+            # Parches combinados en los matchups (el actual primero), p. ej. ["16.24", "16.23", "16.22"]
+            "data_patches": patches_in(used_pages),
             "meta": meta_list[:LIST_SIZE],
             "lane": lane_list[:LIST_SIZE],
             "pool": pool_list[:LIST_SIZE],

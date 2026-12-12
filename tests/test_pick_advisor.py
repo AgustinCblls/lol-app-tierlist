@@ -88,7 +88,7 @@ class FakeLola:
                               {"name": "Malphite", "rank": 2, "winrate": 50.5, "tier": "A"},
                               {"name": "Zed", "rank": 3, "winrate": 50.0, "tier": "A"}]}
 
-    def get_champion_counters(self, champ, lane):
+    def get_champion_matchups(self, champ, lane):
         return {"matchups": {"Lux": {"winrate": 45.0, "games": 900}, "Malphite": {"winrate": 53.0, "games": 400}}}
 
 
@@ -137,6 +137,20 @@ def test_suggest_picks_only_keeps_candidates(monkeypatch):
     prompt = calls[0]["contents"]
     assert "El rival ya eligió: Zed" in prompt and "55.0% vs Zed" in prompt
     assert "Mi rival de línea (deducido por su campeón): Zed" in prompt and "Counters de Zed en mi línea" in prompt
+
+
+def test_picks_prompt_shows_combined_patches_and_each_patch(monkeypatch):
+    svc, calls = fake_gemini(monkeypatch, {"best": None, "summary": "s", "meta": [], "pool": []})
+    lux = {"champion": "Lux", "winrate": 51.0, "reasons": ["55.0% vs Zed"],
+           "matchup": {"opponent": "Zed", "winrate": 55.0, "games": 1400,
+                       "patches": [{"patch": "16.24", "winrate": 58.12, "games": 400},
+                                   {"patch": "16.23", "winrate": 54.0, "games": 5000}]}}
+    svc.suggest_picks({**ADVICE, "meta": [lux], "data_patches": ["16.24", "16.23", "16.22"]})
+    prompt = calls[0]["contents"]
+    assert "Matchups combinando los parches 16.24, 16.23, 16.22 (el actual es 16.24" in prompt
+    assert "[vs Zed por parche: 16.24: 58.1% en 400 partidas, 16.23: 54.0% en 5000 partidas]" in prompt
+    svc.suggest_picks(ADVICE)                                   # sin datos de parches: ni la línea ni el desglose
+    assert "Matchups combinando" not in calls[1]["contents"] and "por parche" not in calls[1]["contents"]
 
 
 def test_suggest_picks_best_outside_lists_is_dropped_and_blind_prompt(monkeypatch):

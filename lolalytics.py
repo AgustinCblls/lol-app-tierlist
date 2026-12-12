@@ -1,19 +1,32 @@
 import os
 import re
 import json
+import time
+import atexit
 import logging
+import threading
 import requests
 from bs4 import BeautifulSoup
 from typing import Dict, List, Any, Optional
 from cache import TTLCache
 from config import user_data_dir
 from ddragon import get_ddragon
+from matchup_patches import combine_patches
 from roles import LANES, normalize_lane
 
 log = logging.getLogger(__name__)
 
 # Las estadísticas de Lolalytics cambian como mucho unas pocas veces al día
 CACHE_TTL_SECONDS = 6 * 3600
+# Matchups: el parche actual se combina con estos parches anteriores (ver matchup_patches.py)
+HISTORY_PATCHES = 2
+# Las páginas de un parche ya cerrado no cambian: se guardan semanas (las vacías, un día por si fue un fallo)
+HISTORY_TTL_SECONDS = 21 * 86400
+HISTORY_EMPTY_TTL_SECONDS = 86400
+# Si falta un parche (sin datos aún o Lolalytics falló), la mezcla se rehace al cabo de unos minutos
+HISTORY_RETRY_SECONDS = 600
+DDRAGON_VERSIONS_URL = "https://ddragon.leagueoflegends.com/api/versions.json"
+COUNTER_LANES = ("top", "jungle", "middle", "bottom", "support")
 # Un rol es viable para un campeón si al menos este % de los jugadores de esa línea lo eligen
 VIABLE_ROLE_MIN_PICKRATE = 1.0
 MAX_VIABLE_ROLES = 3
@@ -21,6 +34,21 @@ MAX_VIABLE_ROLES = 3
 
 class LolalyticsUnavailable(RuntimeError):
     """Lolalytics no respondió o cambió el formato de su página y no se pudieron leer datos."""
+
+
+def matchup_difficulty(wr: float, delta: float = 0.0):
+    """(dificultad, nivel, consejo) de un enfrentamiento por su winrate y su Δ normalizado de Lolalytics."""
+    if wr >= 52.5 or delta >= 1.5:
+        return ("Favorable (Tienes Ventaja)", "easy",
+                f"Tienes ventaja natural en este enfrentamiento ({wr}% WR). Juega proactivo, presiona desde los "
+                "primeros niveles y castiga sus enfriamientos.")
+    if wr <= 48.5 or delta <= -1.5:
+        return ("Desfavorable (Counter / En Desventaja)", "hard",
+                f"El rival tiene ventaja estadística en este matchup ({wr}% WR). Prioriza el control de oleadas "
+                "bajo tu torre, evita duelos 1v1 extendidos y coordina emboscadas con tu jungla.")
+    return ("Skill Matchup (Duelo Equilibrado)", "skill",
+            f"Enfrentamiento de pura habilidad ({wr}% WR). Quien cometa el primer error o consiga el pico de "
+            "nivel 2 / 6 tomará la iniciativa.")
 
 # Mapeo de estilos principales de runas en League of Legends
 STYLE_NAMES = {
@@ -153,6 +181,16 @@ class LolalyticsClient:
         })
         self._cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS, max_entries=400,
                                path=os.path.join(user_data_dir("cache"), "lolalytics.json"))
+        # Páginas de counters de parches anteriores (compactas y de larga duración, en su propio archivo)
+        self._history = TTLCache(ttl_seconds=HISTORY_TTL_SECONDS, max_entries=800,
+                                 path=os.path.join(user_data_dir("cache"), "lolalytics_patches.json"),
+                                 save_delay=5.0)
+        atexit.register(self._history.flush)
+        # Matchups combinados entre parches: se recalculan al momento a partir de las páginas guardadas
+        self._combined = TTLCache(ttl_seconds=CACHE_TTL_SECONDS, max_entries=300)
+        self._history_failed: Dict[str, float] = {}
+        self._patch_order_cache: Optional[List[str]] = None
+        self._patch_lock = threading.Lock()
 
     def _cached(self, key: str, loader):
         """Devuelve el valor cacheado o lo calcula con loader() y lo guarda (solo si no falla)."""
@@ -377,7 +415,7 @@ class LolalyticsClient:
         """
         slug = self._slugify_champion(champion_name)
         norm_lane = normalize_lane(lane)
-        return self._cached(f"build:{slug}:{norm_lane or 'default'}:{tier}",
+        return self._cached(f"build2:{slug}:{norm_lane or 'default'}:{tier}",
                             lambda: self._fetch_champion_build(champion_name, slug, norm_lane, tier))
 
     def _fetch_champion_build(self, champion_name: str, slug: str, norm_lane: Optional[str], tier: str) -> Dict[str, Any]:
@@ -526,14 +564,40 @@ class LolalyticsClient:
         popular = format_build(build_summaries[0], "Most Popular")
         highest_wr = format_build(build_summaries[1], "Highest Win Rate") if len(build_summaries) > 1 else popular
 
+        # Todos los objetos que construye el campeón en esta línea y las botas, con su popularidad y winrate:
+        # de ahí salen las alternativas de la build (la build resumida solo trae 1-3 opciones por hueco)
+        page = next((o for o in objs if isinstance(o, dict) and "popularItem" in o), None) or {}
         result = {
             "champion": champion_name,
             "slug": slug,
             "lane": norm_lane,
             "most_popular": popular,
-            "highest_winrate": highest_wr
+            "highest_winrate": highest_wr,
+            "item_pool": self._item_table(resolve(page.get("popularItem")), item_names),
+            "boots_pool": self._item_table(resolve(page.get("boots")), item_names),
         }
         return result
+
+    @staticmethod
+    def _item_table(rows: Any, item_names: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """
+        Filas de Lolalytics [id, winrate, % de partidas, partidas, ...] como objetos de Data Dragon que existen en
+        el parche, ordenados por popularidad. Las filas mal formadas o de objetos que no existen se ignoran.
+        """
+        dd = get_ddragon()
+        out = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, list) or len(row) < 4:
+                continue
+            try:
+                item_id, wr, pick, games = int(row[0]), float(row[1]), float(row[2]), int(row[3])
+            except (TypeError, ValueError):
+                continue
+            name = dd.item_name(item_id) or item_names.get(str(item_id))
+            if not name or not dd.item_available(item_id):
+                continue
+            out.append({"id": item_id, "name": name, "wr": round(wr, 1), "pick": round(pick, 1), "games": games})
+        return sorted(out, key=lambda i: i["pick"], reverse=True)
 
     def get_champion_multi_builds(self, champion_name: str, requested_lane: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
         """
@@ -565,8 +629,30 @@ class LolalyticsClient:
         obteniendo el winrate relativo, la dificultad, objetos recomendados de counter y consejos de línea.
         """
         lane = normalize_lane(lane)
-        return self._cached(f"matchup:{my_champion.lower()}:{enemy_champion.lower()}:{lane or 'all'}",
-                            lambda: self._fetch_matchup_analysis(my_champion, enemy_champion, lane))
+        analysis = self._cached(f"matchup:{my_champion.lower()}:{enemy_champion.lower()}:{lane or 'all'}",
+                                lambda: self._fetch_matchup_analysis(my_champion, enemy_champion, lane))
+        # El winrate (y con él la dificultad) combinando el parche actual con los anteriores
+        combined = self.combined_matchup(my_champion, enemy_champion, lane)
+        if not combined or len(combined.get("patches") or []) < 2:
+            return analysis
+        wr = round(combined["winrate"], 2)   # dos decimales, como el winrate de la página del matchup
+        difficulty, diff_level, tip = matchup_difficulty(wr)
+        return {**analysis, "winrate": wr, "games": combined.get("total_games") or analysis["games"],
+                "difficulty": difficulty, "diff_level": diff_level, "tip": tip,
+                "patches": combined["patches"], "current_winrate": analysis["winrate"]}
+
+    def combined_matchup(self, champion: str, rival: str, lane: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """El matchup de champion contra rival combinando parches (get_champion_matchups), o None sin datos."""
+        try:
+            matchups = self.get_champion_matchups(champion, lane).get("matchups") or {}
+        except Exception as e:
+            log.warning("Sin matchups combinados de %s: %s", champion, e)
+            return None
+        entry = matchups.get(rival)
+        if entry is None:   # nombres distintos en el cliente y en Lolalytics (Wukong, Nunu...): por el slug
+            slug = self._slugify_champion(rival)
+            entry = next((m for m in matchups.values() if m.get("slug") == slug), None)
+        return entry
 
     def _fetch_matchup_analysis(self, my_champion: str, enemy_champion: str, lane: Optional[str]) -> Dict[str, Any]:
         my_slug = self._slugify_champion(my_champion)
@@ -601,18 +687,7 @@ class LolalyticsClient:
         if match_games:
             games = int(match_games.group(2).replace(",", ""))
 
-        if wr >= 52.5 or delta >= 1.5:
-            difficulty = "Favorable (Tienes Ventaja)"
-            diff_level = "easy"
-            tip = f"Tienes ventaja natural en este enfrentamiento ({wr}% WR). Juega proactivo, presiona desde los primeros niveles y castiga sus enfriamientos."
-        elif wr <= 48.5 or delta <= -1.5:
-            difficulty = "Desfavorable (Counter / En Desventaja)"
-            diff_level = "hard"
-            tip = f"El rival tiene ventaja estadística en este matchup ({wr}% WR). Prioriza el control de oleadas bajo tu torre, evita duelos 1v1 extendidos y coordina emboscadas con tu jungla."
-        else:
-            difficulty = "Skill Matchup (Duelo Equilibrado)"
-            diff_level = "skill"
-            tip = f"Enfrentamiento de pura habilidad ({wr}% WR). Quien cometa el primer error o consiga el pico de nivel 2 / 6 tomará la iniciativa."
+        difficulty, diff_level, tip = matchup_difficulty(wr, delta)
 
         # Identificación de arquetipos y objetos counter
         HEAVY_HEALERS = {"aatrox", "vladimir", "warwick", "fiora", "sylas", "drmundo", "briar", "swain", "illaoi", "soraka", "yuumi", "nasus", "kayn", "olaf", "trundle"}
@@ -664,36 +739,155 @@ class LolalyticsClient:
 
     def cached_champion_counters(self, champion_name: str, lane: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Los counters si ya están en caché, sin descargarlos (None si hay que pedirlos)."""
-        return self._cache.get(f"counters2:{champion_name.lower()}:{normalize_lane(lane) or 'all'}")
+        return self._cache.get(f"counters4:{champion_name.lower()}:{normalize_lane(lane) or 'all'}")
 
     def get_champion_counters(self, champion_name: str, lane: Optional[str] = None) -> Dict[str, Any]:
         """
-        Extrae los counters directos de un campeón desde Lolalytics:
+        Página de counters de un campeón en el parche actual de Lolalytics:
         - worst: Los 5 campeones que más le ganan (Peores Matchups / Counters rivales)
         - best: Los 5 campeones a los que más destroza (Mejores Matchups / Presas Fáciles)
+        - patch: el parche de los datos (ej. "16.24")
+        Para elegir campeón conviene get_champion_matchups, que la combina con los parches anteriores.
         """
         lane = normalize_lane(lane)
-        # "counters2": incluye todos los matchups (las entradas antiguas de la caché solo traían 5 y 5)
-        return self._cached(f"counters2:{champion_name.lower()}:{lane or 'all'}",
+        # "counters4": todos los matchups con WR vs, WR de todos contra ese rival, Δ1, Δ2, partidas y el parche
+        return self._cached(f"counters4:{champion_name.lower()}:{lane or 'all'}",
                             lambda: self._fetch_champion_counters(champion_name, lane))
 
-    def _fetch_champion_counters(self, champion_name: str, lane: Optional[str]) -> Dict[str, Any]:
+    # ------------------------------------------------------------ matchups de varios parches
+
+    def get_champion_matchups(self, champion_name: str, lane: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Matchups de un campeón en una línea combinando el parche actual con los HISTORY_PATCHES anteriores
+        (matchup_patches.combine_patches): {"patch", "patches", "matchups": {rival: {"winrate" combinado,
+        "games" efectivas, "total_games", "patches": lo de cada parche, "change"}}}.
+        Así, al salir un parche, unos pocos cientos de partidas no deciden solos un matchup.
+        """
+        lane = normalize_lane(lane)
+        key = f"matchups:{champion_name.lower()}:{lane or 'all'}"
+        cached = self._combined.get(key)
+        if cached is not None:
+            return cached
+
+        complete, missing = True, None
+        try:
+            current = self.get_champion_counters(champion_name, lane)
+        except LolalyticsUnavailable as e:
+            # Parche recién salido: puede que aún no haya datos de este campeón en esta línea
+            current, complete, missing = None, False, e
+        patch = (current or {}).get("patch") or self.latest_patch()
+        history = []
+        for old in self.previous_patches(patch):
+            page = self.get_patch_counters(champion_name, lane, old)
+            if page is None:
+                complete = False
+            history.append(page or {"patch": old, "rows": []})
+        if current is None and not any(page["rows"] for page in history):
+            raise missing or LolalyticsUnavailable(f"Sin matchups de {champion_name} en Lolalytics.")
+
+        result = combine_patches({"patch": patch, "rows": (current or {}).get("rows") or []}, history)
+        self._combined.set(key, result, ttl=None if complete else HISTORY_RETRY_SECONDS)
+        return result
+
+    def cached_champion_matchups(self, champion_name: str, lane: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Los matchups combinados si ya están calculados, sin descargar nada (None si hay que pedirlos)."""
+        return self._combined.get(f"matchups:{champion_name.lower()}:{normalize_lane(lane) or 'all'}")
+
+    def get_patch_counters(self, champion_name: str, lane: Optional[str], patch: str) -> Optional[Dict[str, Any]]:
+        """
+        Página de counters de un parche anterior:
+        {"patch", "rows": [{"name", "slug", "winrate", "all_winrate", "games"}]}.
+        Se guarda semanas (ya no cambia). None si Lolalytics falló (no se reintenta en unos minutos).
+        """
+        lane = normalize_lane(lane)
+        key = f"patch-counters:{champion_name.lower()}:{lane or 'all'}:{patch}"
+        cached = self._history.get(key)
+        if cached is not None:
+            return cached
+        if time.time() - self._history_failed.get(key, 0) < HISTORY_RETRY_SECONDS:
+            return None
+        log.info(f"Obteniendo counters de {champion_name} ({lane or 'general'}) del parche {patch} en Lolalytics...")
+        try:
+            page = self._fetch_counters_page(champion_name, lane, patch)
+        except Exception as e:
+            self._history_failed[key] = time.time()
+            log.warning("Sin counters de %s (%s) del parche %s: %s", champion_name, lane or "general", patch, e)
+            return None
+        rows = [{"name": r["name"], "slug": r["slug"], "winrate": r["winrate"], "all_winrate": r["all_winrate"],
+                 "games": r["games"]} for r in page["rows"]]
+        if page.get("patch") and page["patch"] != patch:
+            # Lolalytics devolvió otro parche (no tiene ese): mejor nada que contar dos veces el actual
+            log.warning("Lolalytics devolvió el parche %s al pedir el %s de %s", page["patch"], patch, champion_name)
+            rows = []
+        value = {"patch": patch, "rows": rows}
+        self._history.set(key, value, ttl=None if rows else HISTORY_EMPTY_TTL_SECONDS)
+        return value
+
+    def _patch_order(self) -> List[str]:
+        """Parches del más nuevo al más viejo ("16.24", "16.23"...) según Data Dragon ([] sin conexión)."""
+        with self._patch_lock:
+            if self._patch_order_cache is None:
+                order = self._history.get("ddragon:patches")
+                if order is None:
+                    order = []
+                    try:
+                        for version in requests.get(DDRAGON_VERSIONS_URL, timeout=5).json():
+                            m = re.match(r"^(\d+)\.(\d+)\.\d+$", str(version))
+                            if m and int(m.group(1)) >= 10:
+                                patch = f"{int(m.group(1))}.{int(m.group(2))}"
+                                if patch not in order:
+                                    order.append(patch)
+                        self._history.set("ddragon:patches", order, ttl=86400)
+                    except Exception as e:
+                        log.warning("No se pudo leer la lista de parches de Data Dragon: %s", e)
+                self._patch_order_cache = order
+            return self._patch_order_cache
+
+    def latest_patch(self) -> Optional[str]:
+        order = self._patch_order()
+        return order[0] if order else None
+
+    def previous_patches(self, patch: Optional[str], count: int = HISTORY_PATCHES) -> List[str]:
+        """Los count parches anteriores a patch, del más reciente al más viejo."""
+        if not patch:
+            return []
+        order = self._patch_order()
+        if patch in order:
+            i = order.index(patch)
+            return order[i + 1:i + 1 + count]
+        # Sin Data Dragon (o parche que aún no figura): el número anterior; los años tienen 24 parches
+        try:
+            major, minor = (int(part) for part in patch.split(".")[:2])
+        except ValueError:
+            return []
+        out = []
+        for _ in range(count):
+            major, minor = (major, minor - 1) if minor > 1 else (major - 1, 24)
+            out.append(f"{major}.{minor}")
+        return out
+
+    # ------------------------------------------------------------------ páginas de counters
+
+    def _fetch_counters_page(self, champion_name: str, lane: Optional[str], patch: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Una página de counters de Lolalytics (la del parche actual, o la de patch):
+        {"patch": el parche que muestra la página, "rows": una fila por rival}. rows vacío si no tiene datos.
+        """
         slug = self._slugify_champion(champion_name)
         url = f"{self.BASE_URL}/{slug}/counters/"
         params = {}
-        if lane and lane in ["top", "jungle", "middle", "bottom", "support"]:
+        if lane and lane in COUNTER_LANES:
             params["lane"] = lane
+        if patch:
+            params["patch"] = patch
 
-        log.info(f"Obteniendo lista de counters de {champion_name} ({lane or 'general'}) en Lolalytics...")
         res = self.session.get(url, params=params, timeout=12)
         if res.status_code != 200:
             raise ValueError(f"No se pudieron cargar los counters de {champion_name}")
 
         soup = BeautifulSoup(res.text, "lxml")
+        shown = re.search(r"Patch\s+([0-9]+\.[0-9]+)", soup.get_text(" ", strip=True))
         cards = soup.find_all("div", class_=re.compile(r"h-\[254px\]"))
-        if not cards:
-            raise LolalyticsUnavailable(f"No se encontraron counters de {champion_name} en Lolalytics "
-                                        "(¿cambió el formato de la web?).")
 
         parsed = []
         for c in cards:
@@ -705,8 +899,13 @@ class LolalyticsClient:
             name = name_el.get_text(strip=True) if name_el else enemy_slug.capitalize()
 
             full_text = c.get_text(separator=" ", strip=True)
-            wr_match = re.search(r"([0-9.]+) ?%", full_text)
-            wr = float(wr_match.group(1)) if wr_match else 50.0
+            # "46.32 % VS Δ 1 -3.46 • Δ 2 -7.98 49.78 % VS 326 Games": tu WR contra él, Δ1, Δ2 y el WR
+            # que consiguen todos los campeones contra él
+            percents = re.findall(r"([0-9.]+) ?%", full_text)
+            wr = float(percents[0]) if percents else 50.0
+            all_wr = float(percents[1]) if len(percents) > 1 else None
+            d1 = re.search(r"Δ ?1 ?(-?[0-9.]+)", full_text)
+            d2 = re.search(r"Δ ?2 ?(-?[0-9.]+)", full_text)
 
             games_match = re.search(r"([0-9,]+) Games", full_text)
             games = int(games_match.group(1).replace(",", "")) if games_match else 0
@@ -716,9 +915,21 @@ class LolalyticsClient:
                 "name": name,
                 "slug": enemy_slug,
                 "winrate": wr,
+                "all_winrate": all_wr,
+                "delta1": float(d1.group(1)) if d1 else None,
+                "delta2": float(d2.group(1)) if d2 else None,
                 "games": games,
                 "avatar_url": avatar_url
             })
+        return {"patch": shown.group(1) if shown else patch, "rows": parsed}
+
+    def _fetch_champion_counters(self, champion_name: str, lane: Optional[str]) -> Dict[str, Any]:
+        log.info(f"Obteniendo lista de counters de {champion_name} ({lane or 'general'}) en Lolalytics...")
+        page = self._fetch_counters_page(champion_name, lane)
+        parsed = page["rows"]
+        if not parsed:
+            raise LolalyticsUnavailable(f"No se encontraron counters de {champion_name} en Lolalytics "
+                                        "(¿cambió el formato de la web o el parche aún no tiene datos?).")
 
         # Filtrar muestras confiables (mínimo 100 partidas si existen)
         valid = [p for p in parsed if p["games"] >= 100] or parsed
@@ -728,10 +939,13 @@ class LolalyticsClient:
         result = {
             "champion": champion_name,
             "lane": lane or "all",
+            "patch": page["patch"],
             "worst": worst,
             "best": best,
-            # Winrate de champion_name contra cada rival (nombre -> datos), para el asesor de picks
+            # Winrate de champion_name contra cada rival en este parche (nombre -> datos)
             "matchups": {p["name"]: {"winrate": p["winrate"], "games": p["games"]} for p in parsed},
+            # Todos los matchups de la línea, para la tabla completa de la pestaña de builds
+            "rows": parsed,
         }
         return result
 

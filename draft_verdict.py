@@ -138,14 +138,14 @@ def analyze_draft(draft: Dict[str, Any],
             log.warning("Sin matchup %s vs %s (%s): %s", ally["champion_name"], enemy["champion_name"], lane, e)
             data = None
         if data and data.get("games", 0) >= MIN_MATCHUP_GAMES:
-            return round(data["winrate"], 1), data["games"]
-        return None, (data or {}).get("games", 0)
+            return round(data["winrate"], 1), data["games"], data.get("patches") or []
+        return None, (data or {}).get("games", 0), (data or {}).get("patches") or []
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         results = list(pool.map(fetch, pairs))
 
     lanes, weighted, weights = [], 0.0, 0.0
-    for (lane, ally, enemy), (winrate, games) in zip(pairs, results):
+    for (lane, ally, enemy), (winrate, games, patches) in zip(pairs, results):
         weight = MY_LANE_WEIGHT if lane == my_lane else (JUNGLE_WEIGHT if lane == "jungle" else 1.0)
         if winrate is not None:
             weighted += (winrate - 50.0) * weight
@@ -160,6 +160,7 @@ def analyze_draft(draft: Dict[str, Any],
             "ally_inferred": bool(ally.get("position_inferred")),
             "winrate": winrate,
             "games": games,
+            "patches": patches,   # el matchup en cada parche (el winrate de arriba los combina)
             "label": lane_label(winrate),
         })
 

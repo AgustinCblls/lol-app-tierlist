@@ -202,3 +202,70 @@ def test_ddragon_keeps_recipes_tags_and_antiheal():
     thorn = DataDragon._item_entry({"name": "Thornmail", "gold": {"total": 2450, "purchasable": True}, "maps": {"11": True},
                                     "description": "reflect damage and apply 40% Wounds for 3 seconds"})
     assert orb["recipe"] == [1052] and orb["tags"] == ["SpellDamage"] and orb["antiheal"] and thorn["antiheal"]
+
+
+def _resist_tags(dd):
+    """Etiquetas reales de resistencias en los objetos falsos de Data Dragon."""
+    dd._data["items"][3111]["tags"] = ["Boots", "SpellBlock", "Tenacity"]
+    dd._data["items"][3047]["tags"] = ["Armor", "Boots"]
+    dd._data["items"][3075]["tags"] = ["Health", "Armor"]
+    dd._data["items"][6653]["tags"] = ["SpellDamage"]
+    dd._data["items"][3157]["tags"] = ["Armor", "SpellDamage", "Active"]
+
+
+def _enemies(*damages):
+    return [{"champion": f"C{i}", "damage": d} for i, d in enumerate(damages)]
+
+
+AI_BUILD = {"build_order": [{"name": "Mercury's Treads", "reason": "CC de Wukong"},
+                            {"name": "Liandry's Torment", "reason": "a"}],
+            "situational": [{"name": "Zhonya's Hourglass", "reason": "b"}]}
+
+
+def test_wrong_resist_boots_are_fixed_against_ad_team(fake_ddragon):
+    _resist_tags(fake_ddragon)
+    fake_ddragon._data["items"][9100] = {"name": "Force of Nature", "purchasable": True, "sr": True, "complete": True,
+                                        "gold": 2800, "tags": ["Health", "SpellBlock"]}
+    raw = {**AI_BUILD, "situational": [{"name": "Force of Nature", "reason": "contra Wukong"},
+                                       {"name": "Zhonya's Hourglass", "reason": "b"}]}
+    items = GamePlanService.resolve_items(raw, None, _enemies("ad", "ad", "ad", "ad", "ap"))
+    assert items["boots"]["name"] == "Plated Steelcaps"
+    assert items["boots"]["change"] == {"kind": "fixed", "of": "Mercury's Treads"}
+    assert "4 AD" in items["boots"]["reason"]
+    # Solo RM: aviso, pero el objeto se queda (hay campeones que escalan con RM)
+    force, zhonya = items["situational"]
+    assert force["name"] == "Force of Nature" and "solo 1 (C4)" in force["warning"]
+    assert "warning" not in zhonya and "warning" not in items["core"][0]
+
+
+def test_wrong_resist_boots_are_fixed_against_ap_team(fake_ddragon):
+    _resist_tags(fake_ddragon)
+    raw = {**AI_BUILD, "build_order": [{"name": "Plated Steelcaps", "reason": "x"}],
+           "situational": [{"name": "Thornmail", "reason": "y"}]}
+    items = GamePlanService.resolve_items(raw, None, _enemies("ap", "ap", "ap", "tank", "tank"))
+    assert items["boots"]["name"] == "Mercury's Treads"
+    assert items["situational"][0]["warning"] == "Da armadura y de los rivales AD hay ninguno"
+
+
+def test_mixed_team_keeps_ai_build(fake_ddragon):
+    _resist_tags(fake_ddragon)
+    items = GamePlanService.resolve_items(AI_BUILD, None, _enemies("ad", "ad", "ap", "ap", "tank"))
+    assert items["boots"]["name"] == "Mercury's Treads" and "change" not in items["boots"]
+
+
+def test_prompt_lists_enemy_damage_and_resist_marks(fake_ddragon):
+    _resist_tags(fake_ddragon)
+    assert game_plan.item_marks(3047) == " [armadura]" and game_plan.item_marks(3111) == " [RM]"
+    assert game_plan.item_marks(6653) == ""
+    fake_ddragon._data["items"][3075]["antiheal"] = True
+    assert game_plan.item_marks(3075) == " [armadura, anticuración]"
+    ctx = {"phase": "in_game", "patch": "99.1.1", "allies": [], "enemy_positions_known": True,
+           "me": {"champion": "Lux", "role": "middle", "damage": "ap", "rank": "r"},
+           "enemies": [{"champion": n, "role": "top", "damage": d, "rank": "r"}
+                       for n, d in (("Jayce", "ad"), ("Wukong", "ad"), ("Zoe", "ap"), ("Ashe", "ad"), ("Senna", "ad"))],
+           "item_catalog": ["Thornmail" + game_plan.item_marks(3075)]}
+    prompt = GamePlanService.format_prompt(ctx)
+    assert "Tipo de daño de los rivales: 4 AD (Jayce, Wukong, Ashe, Senna), 1 AP (Zoe), 0 tanques." in prompt
+    assert "Thornmail [armadura, anticuración]" in prompt
+    # La marca copiada por la IA no impide encontrar el objeto
+    assert GamePlanService._resolve_item("Thornmail [armadura]")["id"] == 3075

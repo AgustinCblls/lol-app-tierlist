@@ -13,6 +13,7 @@ from config import get_setting
 from ddragon import get_ddragon
 from lcu_connector import LCUConnector
 from lolalytics import LolalyticsClient
+from matchup_patches import flip
 from positions import SMITE_SPELL_ID, infer_team_positions
 from player_profile import (empty_profile, parse_lcu_match_history, parse_lcu_rank, parse_riot_match,
                             parse_riot_rank, summarize_recent_games)
@@ -29,6 +30,29 @@ IN_GAME_PHASES = ("InProgress", "GameStart", "Reconnect")
 # 10 jugadores x (1 rango + 1 lista + 5 partidas) = 70 peticiones, dentro del límite de 100 cada 2 min
 RIOT_MATCHES_PER_PLAYER = 5
 SCOUT_WORKERS = 5
+
+
+def spell_names(player: Dict[str, Any], dd: Any) -> List[str]:
+    """Hechizos de invocador por número (spell1Id / spell2Id del cliente o de la Riot API), en inglés."""
+    names = [dd.spell_name(player.get(key)) for key in ("spell1Id", "spell2Id")]
+    return [n for n in names if n]
+
+
+def live_spell_names(player: Dict[str, Any], dd: Any) -> List[str]:
+    """
+    Hechizos de invocador de la Live Client Data API. "displayName" viene en el idioma del cliente; el
+    identificador interno de "rawDisplayName" (GeneratedTip_SummonerSpell_SummonerDot_DisplayName) da el
+    nombre en inglés, el mismo que el resto de la app.
+    """
+    names = []
+    for spell in (player.get("summonerSpells") or {}).values():
+        spell = spell or {}
+        raw = str(spell.get("rawDisplayName") or "")
+        internal = next((part for part in raw.split("_") if part.startswith("Summoner") and part != "SummonerSpell"), "")
+        name = dd.spell_name_by_id(internal) or spell.get("displayName")
+        if name:
+            names.append(str(name))
+    return names[:2]
 
 
 class ScoutService:
@@ -210,7 +234,8 @@ class ScoutService:
             profile["badges"] = ["[i] BOT"]
         profile.update(champion_name=entry["champion_name"], champion_id=entry["champion_id"], is_me=entry["is_me"],
                        champion_locked=entry.get("champion_locked", True),
-                       position_inferred=bool(entry.get("position_inferred")), has_smite=bool(entry.get("has_smite")))
+                       position_inferred=bool(entry.get("position_inferred")), has_smite=bool(entry.get("has_smite")),
+                       spells=list(entry.get("spells") or []))
         return profile
 
     def _scout_roster(self, entries: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -273,6 +298,7 @@ class ScoutService:
                 "is_bot": bool(p.get("isBot")),
                 "has_smite": any("SummonerSmite" in str((spells or {}).get("rawDisplayName", ""))
                                  for spells in (p.get("summonerSpells") or {}).values()),
+                "spells": live_spell_names(p, dd),
             })
         log.info("Live Client Data detectó %d jugadores (mi equipo: %s)", len(entries), my_team)
         return entries
@@ -306,6 +332,7 @@ class ScoutService:
                     })
             return entries, game_id
 
+        dd = get_ddragon()
         for idx, sel in enumerate(game_data.get("playerChampionSelections", [])):
             cid = sel.get("championId", 0)
             entries.append({
@@ -316,6 +343,7 @@ class ScoutService:
                 "champion_id": cid,
                 "is_me": bool(my_puuid) and sel.get("puuid") == my_puuid,
                 "is_ally": idx < 5,
+                "spells": spell_names(sel, dd),
             })
         return entries, game_id
 
@@ -333,6 +361,7 @@ class ScoutService:
         parts = spec["participants"]
         me = next((p for p in parts if p.get("puuid") == my_puuid), None)
         my_team_id = me.get("teamId", 100) if me else 100
+        dd = get_ddragon()
         entries = []
         for p in parts:
             cid = p.get("championId", 0)
@@ -346,6 +375,7 @@ class ScoutService:
                 "is_ally": p.get("teamId") == my_team_id,
                 "is_bot": bool(p.get("bot")),
                 "has_smite": SMITE_SPELL_ID in (p.get("spell1Id"), p.get("spell2Id")),
+                "spells": spell_names(p, dd),
             })
         log.info("Spectator API devolvió %d jugadores", len(entries))
         return entries, spec.get("gameId") or 999998
@@ -505,11 +535,31 @@ class ScoutService:
             "team_balance": calculate_team_balance(allies, enemies),
         }
 
+    COUNTER_SUGGESTIONS = 5
+    COUNTER_SUGGESTION_MIN_GAMES = 100
+
+    def _counter_suggestions(self, enemy: str, role: Optional[str]) -> List[Dict[str, Any]]:
+        """
+        Los que mejor le ganan al rival en tu línea, combinando parches: su página da el winrate DEL RIVAL
+        contra cada uno, así que se muestra el complemento (el tuyo si eliges a ese counter) y lo de cada parche.
+        """
+        matchups = self.lolalytics.get_champion_matchups(enemy, role).get("matchups") or {}
+        best = sorted((item for item in matchups.items() if item[1]["games"] >= self.COUNTER_SUGGESTION_MIN_GAMES),
+                      key=lambda item: item[1]["winrate"])[:self.COUNTER_SUGGESTIONS]
+        out = []
+        for name, data in best:
+            mine = flip(data)
+            slug = data.get("slug") or "".join(ch for ch in name.lower() if ch.isalnum())
+            out.append({"name": name, "avatar_url": f"https://cdn5.lolalytics.com/champx46/{slug}.webp",
+                        "winrate": round(mine["winrate"], 1), "patches": mine["patches"]})
+        return out
+
     def _build_champ_select_result(self, session: Dict[str, Any]) -> Dict[str, Any]:
         my_cell_id = session.get("localPlayerCellId")
         has_anonymous = False
         entries: List[Dict[str, Any]] = []
         anonymous: List[Tuple[int, Dict[str, Any]]] = []
+        dd = get_ddragon()
 
         for idx, p in enumerate(session.get("myTeam", [])):
             is_me = p.get("cellId") == my_cell_id
@@ -519,19 +569,20 @@ class ScoutService:
             # championId solo se rellena al fijar; mientras tanto es el campeón en hover (championPickIntent)
             locked = bool(p.get("championId"))
             puuid = p.get("puuid")
+            spells = spell_names(p, dd)
             if not puuid or len(puuid) < 5:
                 # Draft anónimo: Riot oculta la identidad de los aliados hasta la pantalla de carga
                 has_anonymous = True
                 profile = empty_profile("TU (Tu cuenta)" if is_me else f"Aliado {p.get('cellId', 0) + 1}", role)
                 profile.update(rank={**profile["rank"], "tier": "ANONIMO"}, streak="En Draft",
                                badges=["[i] SoloQ Draft Anonimo"], champion_name=champ_name, is_me=is_me,
-                               champion_locked=locked)
+                               champion_locked=locked, spells=spells)
                 anonymous.append((idx, profile))
             else:
                 # Sin nombre: scout_puuid lo obtiene del LCU a partir del PUUID
                 entries.append({"name": "", "puuid": puuid, "position": role, "champion_name": champ_name,
                                 "champion_id": champ_id, "is_me": is_me, "is_ally": True,
-                                "champion_locked": locked})
+                                "champion_locked": locked, "spells": spells})
 
         allies, _ = self._scout_roster(entries)
         for idx, profile in anonymous:
@@ -555,8 +606,8 @@ class ScoutService:
                 if my_champ and my_champ != "Eligiendo...":
                     direct_matchup = self.lolalytics.get_matchup_analysis(my_champ, enemy_picks[0], my_role)
                 else:
-                    counters = self.lolalytics.get_champion_counters(enemy_picks[0], my_role)
-                    counter_suggestions = {"enemy_champion": enemy_picks[0], "counters": counters.get("worst", [])}
+                    counter_suggestions = {"enemy_champion": enemy_picks[0],
+                                           "counters": self._counter_suggestions(enemy_picks[0], my_role)}
             except Exception as e:
                 log.warning("No se pudo obtener matchup/counters en champ select: %s", e)
 

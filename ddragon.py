@@ -13,7 +13,8 @@ import sys
 import json
 import threading
 import requests
-from typing import Any, Dict, List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +26,21 @@ STARTING_GOLD = 500   # oro con el que empieza cada jugador en la Grieta del Inv
 
 # Campeones cuyas puntuaciones de Data Dragon (info.attack / info.magic) dan una clase de daño incorrecta
 DAMAGE_TYPE_OVERRIDES = {"Belveth": "ad", "Gwen": "ap", "Qiyana": "ad"}
+
+# Habilidades de los campeones para la IA (un archivo aparte: no se descargan todas, solo las de cada partida)
+KITS_FILE = "kits.json"
+KITS_FORMAT = 2        # súbelo si cambia lo que se guarda de cada campeón: el archivo se vuelve a generar
+KIT_TEXT_CHARS = 170   # descripción corta: la primera frase o dos de cada habilidad
+
+
+def _short_text(raw: Any, limit: int = KIT_TEXT_CHARS) -> str:
+    """Descripción de Data Dragon sin etiquetas HTML ni marcadores (%i:OnHit%, {{ e1 }}), recortada a las primeras frases."""
+    text = re.sub(r"<[^>]+>|%i:[^%\s]*%|\{\{[^}]*\}\}", " ", str(raw or ""))
+    text = re.sub(r"\s+([,.;:])", r"\1", re.sub(r"\s+", " ", text)).strip()
+    if len(text) <= limit:
+        return text
+    cut = text.rfind(". ", 0, limit)
+    return text[:cut + 1] if cut >= 40 else text[:limit].rstrip() + "…"
 
 
 def _cache_dir() -> str:
@@ -58,6 +74,8 @@ class DataDragon:
     def __init__(self, cache_dir: Optional[str] = None):
         self.cache_dir = cache_dir or _cache_dir()
         self._refresh_lock = threading.Lock()
+        self._kits_lock = threading.Lock()
+        self._kits: Optional[Dict[str, Any]] = None
         self._set_data({})
         self._load_from_disk()
 
@@ -350,6 +368,11 @@ class DataDragon:
         item = self._data["items"].get(_to_int(item_id))
         return item.get("starter") if item else None
 
+    def item_is_complete(self, item_id: Any) -> bool:
+        """Si es un objeto final o unas botas mejoradas (lo que cuenta como hueco de la build)."""
+        item = self._data["items"].get(_to_int(item_id))
+        return bool(item and item.get("complete"))
+
     def item_is_boots(self, item_id: Any) -> bool:
         item = self._data["items"].get(_to_int(item_id))
         return bool(item and item.get("boots"))
@@ -362,6 +385,11 @@ class DataDragon:
     def item_tags(self, item_id: Any) -> List[str]:
         item = self._data["items"].get(_to_int(item_id))
         return list(item.get("tags") or []) if item else []
+
+    def item_resists(self, item_id: Any) -> Set[str]:
+        """Qué resistencias da el objeto: {"armor"}, {"mr"}, las dos o ninguna (según sus etiquetas)."""
+        tags = set(self.item_tags(item_id))
+        return ({"armor"} if "Armor" in tags else set()) | ({"mr"} if tags & {"SpellBlock", "MagicResist"} else set())
 
     def item_antiheal(self, item_id: Any) -> bool:
         item = self._data["items"].get(_to_int(item_id))
@@ -405,6 +433,93 @@ class DataDragon:
     def spell_icon_url(self, spell_key: Any) -> Optional[str]:
         spell_id = self.spell_key_name(spell_key)
         return f"{DDRAGON_URL}/cdn/{self.version}/img/spell/{spell_id}.png" if spell_id else None
+
+    def spell_name(self, spell_key: Any) -> Optional[str]:
+        """Nombre en inglés de un hechizo de invocador por su número (4 -> 'Flash')."""
+        spell = self._data["spells"].get(_to_int(spell_key))
+        return spell["name"] if spell else None
+
+    def spell_name_by_id(self, spell_id: Any) -> Optional[str]:
+        """Nombre a partir del identificador interno ('SummonerDot' -> 'Ignite'). Los Castigos mejorados son 'Smite'."""
+        wanted = str(spell_id or "")
+        name = next((s["name"] for s in self._data["spells"].values() if wanted and s.get("id") == wanted), None)
+        return name or ("Smite" if "Smite" in wanted else None)
+
+    # ------------------------------------------------------------ habilidades
+
+    def champion_kits(self, champions: List[Any], fetch: bool = True) -> Dict[str, Dict[str, Any]]:
+        """
+        Pasiva y habilidades (Q, W, E y R: nombre, descripción corta y enfriamiento) de cada campeón en el
+        parche actual, en el orden recibido. Para la IA: así no confunde habilidades ni se pierde con
+        campeones más nuevos que ella. Se descargan una vez por campeón y parche y quedan en kits.json;
+        sin conexión (o con fetch=False) se omiten los que falten.
+        """
+        if not self._data["version"]:
+            return {}
+        kits = self._load_kits()
+        folders = {}
+        for champion in champions:
+            folder = self.champion_folder(champion)
+            if folder and champion not in folders:
+                folders[champion] = folder
+        missing = sorted({f for f in folders.values() if f not in kits["champions"]})
+        if missing and fetch:
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                fetched = {f: kit for f, kit in zip(missing, pool.map(self._fetch_kit, missing)) if kit}
+            if fetched:
+                with self._kits_lock:
+                    kits["champions"].update(fetched)
+                    self._save_kits(kits)
+        return {str(champion): kits["champions"][folder] for champion, folder in folders.items()
+                if folder in kits["champions"]}
+
+    def _load_kits(self) -> Dict[str, Any]:
+        with self._kits_lock:
+            if self._kits is None or self._kits.get("version") != self._data["version"]:
+                stored: Any = {}
+                try:
+                    with open(os.path.join(self.cache_dir, KITS_FILE), "r", encoding="utf-8") as f:
+                        stored = json.load(f)
+                except (OSError, ValueError):
+                    pass
+                if not isinstance(stored, dict) or stored.get("version") != self._data["version"] \
+                        or stored.get("format") != KITS_FORMAT or not isinstance(stored.get("champions"), dict):
+                    stored = {"version": self._data["version"], "format": KITS_FORMAT, "champions": {}}
+                self._kits = stored
+            return self._kits
+
+    def _save_kits(self, kits: Dict[str, Any]) -> None:
+        try:
+            os.makedirs(self.cache_dir, exist_ok=True)
+            path = os.path.join(self.cache_dir, KITS_FILE)
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(kits, f)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            log.warning("No se pudieron guardar las habilidades de los campeones: %s", e)
+
+    def _fetch_kit(self, folder: str) -> Optional[Dict[str, Any]]:
+        url = f"{DDRAGON_URL}/cdn/{self.version}/data/en_US/champion/{folder}.json"
+        try:
+            data = requests.get(url, timeout=6).json()["data"][folder]
+        except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+            log.warning("No se pudieron descargar las habilidades de %s: %s", folder, e)
+            return None
+        return self.kit_entry(data)
+
+    @staticmethod
+    def kit_entry(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Resumen de las habilidades de un campeón a partir de su archivo de Data Dragon (champion/<id>.json)."""
+        spells = data.get("spells") or []
+        if len(spells) != 4:
+            return None
+        passive = data.get("passive") or {}
+        return {
+            "passive": {"name": passive.get("name", ""), "text": _short_text(passive.get("description"))},
+            "spells": [{"key": key, "name": spell.get("name", ""), "text": _short_text(spell.get("description")),
+                        "cooldown": str(spell.get("cooldownBurn") or "")}
+                       for key, spell in zip("QWER", spells)],
+        }
 
 
 _instance: Optional[DataDragon] = None

@@ -166,25 +166,36 @@ function gamePlanGold(gold) {
     return gold ? `<span class="gp-gold">${Number(gold).toLocaleString('es-ES')} de oro</span>` : '';
 }
 
-// Build de la IA: inicio, orden de compra (botas incluidas), habilidades y situacionales.
-// Las builds guardadas con versiones anteriores no traen inicio, orden ni habilidades: se muestra lo que haya.
+// Build de la IA: inicio, build completa en orden de compra (botas incluidas), habilidades, situacionales (con el
+// objeto al que reemplazan) y otras opciones habituales de Lolalytics.
+// Las builds guardadas con versiones anteriores no traen todo: se muestra lo que haya.
 function gamePlanBuildHtml(build) {
     if (!build) return '';
     const icon = (item) => `<img class="gp-item-img" src="${escapeHtml(item.icon)}" alt="" title="${escapeHtml(item.name)}" onerror="this.style.display='none'">`;
-    const baseTag = (on) => on ? '<span class="gp-base-tag" title="La IA no dio uno válido: es el más jugado según Lolalytics">Lolalytics</span>' : '';
+    const baseTag = (on) => on ? '<span class="gp-base-tag" title="Lo puso la app con los datos de Lolalytics: la IA no dio uno válido para este hueco">Lolalytics</span>' : '';
+    const pct = (value) => `${Number(value).toLocaleString('es-ES', { maximumFractionDigits: 1 })}%`;
+    // Situacional: qué objeto de la build dejarías de comprar para hacerle hueco
+    const replacesTag = (item) => item.replaces
+        ? `<span class="gp-change swap" title="Objeto de la build que cambiarías por este">🔁 en lugar de ${escapeHtml(item.replaces)}</span>` : '';
     // Qué cambió la IA frente a la build habitual de Lolalytics
     const changeTag = (item) => {
         const c = item.change;
         if (!c) return '';
         const text = { instead: `🔁 en vez de ${c.of || ''}`, earlier: '⬆️ antes de lo habitual',
-                       later: '⬇️ más tarde de lo habitual', new: '✨ fuera de lo habitual' }[c.kind];
-        return text ? `<span class="gp-change ${c.kind}" title="Cambio de la IA frente a la build más jugada en Lolalytics">${escapeHtml(text)}</span>` : '';
+                       later: '⬇️ más tarde de lo habitual', new: '✨ fuera de lo habitual',
+                       fixed: `🔧 corregido (la IA puso ${c.of || ''})` }[c.kind];
+        const title = c.kind === 'fixed'
+            ? 'La app cambió las botas que eligió la IA porque protegían contra el tipo de daño que el rival casi no tiene'
+            : 'Cambio de la IA frente a la build más jugada en Lolalytics';
+        return text ? `<span class="gp-change ${c.kind}" title="${escapeHtml(title)}">${escapeHtml(text)}</span>` : '';
     };
+    // Aviso de la app: el objeto da una resistencia que casi no sirve contra este rival
+    const warnLine = (item) => item.warning ? `<span class="gp-warn">⚠️ ${escapeHtml(item.warning)}</span>` : '';
     const usualLine = (text) => text ? `<div class="gp-usual">Habitual en Lolalytics: ${escapeHtml(text)}</div>` : '';
     const withReason = (item) => `
         <div class="gp-build-row">
             ${icon(item)}
-            <div><strong>${escapeHtml(item.name)} ${gamePlanGold(item.gold)}</strong><span>${escapeHtml(item.reason || '')}</span></div>
+            <div><strong>${escapeHtml(item.name)} ${gamePlanGold(item.gold)} ${baseTag(item.from_base)} ${replacesTag(item)}</strong><span>${escapeHtml(item.reason || '')}</span>${warnLine(item)}</div>
         </div>`;
 
     // Inicio: objetos con su cantidad y el oro que usan (de 500)
@@ -208,7 +219,7 @@ function gamePlanBuildHtml(build) {
             <span class="gp-step">${s.label}</span>
             ${icon(s.item)}
             <div><strong>${escapeHtml(s.item.name)} ${gamePlanGold(s.item.gold)} ${baseTag(s.item.from_base)} ${changeTag(s.item)}</strong>
-                ${s.item.reason ? `<span>${escapeHtml(s.item.reason)}</span>` : ''}</div>
+                ${s.item.reason ? `<span>${escapeHtml(s.item.reason)}</span>` : ''}${warnLine(s.item)}</div>
         </div>`).join('');
 
     // Habilidades: prioridad para subirlas (la R siempre que se pueda)
@@ -220,6 +231,17 @@ function gamePlanBuildHtml(build) {
         ${skills.reason ? `<div class="gp-skill-reason">${escapeHtml(skills.reason)}</div>` : ''}
         ${usualLine(skills.usual)}` : '';
 
+    // Otras opciones: objetos que también construye tu campeón en tu rol, con su popularidad y winrate
+    const options = build.options || [];
+    const optionsHtml = options.length ? `
+        <div class="gp-build-label">Otras opciones habituales <span class="gp-build-sub gp-muted">Lolalytics: % de partidas en que se compra · % de victorias</span></div>
+        <div class="gp-options">${options.map(o => `
+            <div class="gp-option" title="${escapeHtml(o.name)}: lo compra el ${pct(o.pick)} de los jugadores de tu campeón en tu rol, que ganan el ${pct(o.wr)} de esas partidas">
+                ${icon(o)}<div><strong>${escapeHtml(o.name)}</strong><span>${pct(o.pick)} · ${pct(o.wr)} WR</span></div>
+            </div>`).join('')}
+        </div>` : '';
+    const fullBuild = (build.core || []).length + (build.boots ? 1 : 0) >= 6;
+
     return `
         <div class="gp-build">
             <div class="gp-build-header">
@@ -229,15 +251,16 @@ function gamePlanBuildHtml(build) {
             <div class="gp-build-grid">
                 <div>
                     ${startHtml}
-                    <div class="gp-build-label">Orden de compra</div>
+                    <div class="gp-build-label">${fullBuild ? 'Build completa · orden de compra' : 'Orden de compra'}</div>
                     <div class="gp-order">${orderHtml || '<span class="gp-status">—</span>'}</div>
                 </div>
                 <div>
                     ${skillsHtml}
-                    <div class="gp-build-label">Situacionales</div>
+                    <div class="gp-build-label">Situacionales <span class="gp-build-sub gp-muted">para cambiar según la partida</span></div>
                     ${(build.situational || []).map(withReason).join('') || '<span class="gp-status">—</span>'}
                 </div>
             </div>
+            ${optionsHtml}
             <div class="gp-status" id="injectAiBuildStatus"></div>
         </div>`;
 }

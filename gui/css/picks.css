@@ -129,6 +129,11 @@
 }
 .pk-ai-reason { font-size: 11px; color: #c7d2fe; margin-top: 4px; }
 
+/* El matchup contra tu rival de línea en cada parche (el winrate de los motivos los combina) */
+.pk-patches { font-size: 10px; color: #94a3b8; margin-top: 3px; cursor: help; }
+.pk-patches b { color: #cbd5e1; font-weight: 600; }
+.pk-data { cursor: help; }
+
 /* Sugerencias de baneo */
 .pk-bans { border: 1px solid rgba(248, 113, 113, 0.35); background: rgba(127, 29, 29, 0.12); border-radius: 8px; padding: 8px 10px; margin-bottom: 12px; }
 .pk-bans.now { border-color: #f87171; box-shadow: 0 0 0 1px rgba(248, 113, 113, 0.35); }

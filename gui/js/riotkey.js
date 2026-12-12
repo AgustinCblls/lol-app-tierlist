@@ -60,7 +60,7 @@ function closeKeyPanels() {
     });
 }
 
-// --- IA de la estrategia (Gemini o Claude)
+// --- IA (Claude o Gemini): keys, modelo e historial
 function renderAiKeyStatus(status) {
     const btn = document.getElementById('aiKeyBtn');
     const text = document.getElementById('aiKeyStatusText');
@@ -69,7 +69,7 @@ function renderAiKeyStatus(status) {
     btn.classList.remove('rk-ok', 'rk-bad');
     if (!status || !status.configured) {
         btn.innerText = '🧠 IA';
-        text.innerText = 'Sin key: no se genera la estrategia de partida. Pega una key de Gemini o de Anthropic.';
+        text.innerText = 'Sin key: la IA no recomienda picks ni escribe la estrategia. Pega una key de Claude o de Gemini.';
     } else if (status.valid === false) {
         btn.classList.add('rk-bad');
         btn.innerText = `🧠 ${status.provider} ✗`;
@@ -77,8 +77,85 @@ function renderAiKeyStatus(status) {
     } else {
         if (status.valid) btn.classList.add('rk-ok');
         btn.innerText = `🧠 ${status.provider}${status.valid ? ' ✓' : ''}`;
-        text.innerText = status.message || `Usando ${status.provider} (${status.model})${status.valid ? ': la key funciona' : ''}. La estrategia se genera al llegar a la selección de campeones.`;
+        text.innerText = status.message || `Usando ${status.model_name || status.model}${status.valid ? ': la key funciona' : ''}.`;
     }
+    renderAiKeys(status);
+    renderAiModels(status);
+}
+
+// Qué keys hay guardadas (nunca se muestran las keys)
+function renderAiKeys(status) {
+    const el = document.getElementById('aiKeysText');
+    if (!el) return;
+    const keys = (status && status.keys) || {};
+    const mark = saved => (saved ? '✓ guardada' : '— sin key');
+    el.innerText = `Key de Claude: ${mark(keys.claude)} · Key de Gemini: ${mark(keys.gemini)}`;
+}
+
+// Lista de modelos agrupada por proveedor; los de un proveedor sin key no se pueden elegir
+function renderAiModels(status) {
+    const select = document.getElementById('aiModelSelect');
+    if (!select) return;
+    const models = (status && status.models) || [];
+    select.innerHTML = '';
+    [['claude', 'Claude (de pago)'], ['gemini', 'Gemini (gratis, con límites)']].forEach(([provider, label]) => {
+        const group = document.createElement('optgroup');
+        group.label = label;
+        models.filter(m => m.provider === provider).forEach(m => {
+            const option = document.createElement('option');
+            option.value = m.id;
+            option.textContent = `${m.name} — ${m.note}${m.available ? '' : ' (falta la key)'}`;
+            option.disabled = !m.available;
+            option.selected = !!m.selected;
+            group.appendChild(option);
+        });
+        if (group.children.length) select.appendChild(group);
+    });
+    select.disabled = !models.some(m => m.available);
+}
+
+function pct(wins, games) {
+    return games ? `${Math.round((wins * 100) / games)}%` : '-';
+}
+
+function renderAiHistory(history) {
+    const box = document.getElementById('aiHistory');
+    if (!box) return;
+    box.innerHTML = '';
+    if (!history || history.status !== 'ok') return;
+
+    const lines = [];
+    const waiting = n => `${n} ${n === 1 ? 'consulta esperando' : 'consultas esperando'} el resultado de su partida`;
+    if (!history.games) {
+        lines.push(history.pending
+            ? `${waiting(history.pending)} (se completa al terminarla).`
+            : 'Todavía no hay partidas con consejos de la IA. Cada consulta se guarda y, al terminar la partida, se le suma si ganaste.');
+    } else {
+        lines.push(`${history.games} partidas con consejos de la IA: ${history.wins} ganadas (${pct(history.wins, history.games)}).`);
+        (history.by_model || []).forEach(m => lines.push(`• ${m.name || m.model}: ${m.wins} de ${m.games} (${pct(m.wins, m.games)})`));
+        const followed = history.picks.followed, other = history.picks.other;
+        if (followed.games || other.games) {
+            lines.push(`Picks: jugaste el recomendado en ${followed.games} (${pct(followed.wins, followed.games)} ganadas) `
+                + `y otro campeón en ${other.games} (${pct(other.wins, other.games)} ganadas).`);
+        }
+        if (history.pending) lines.push(`${waiting(history.pending)}.`);
+        if (history.games < 20) lines.push('El resultado depende de mucho más que la IA: con menos de 20 partidas estos porcentajes dicen poco.');
+    }
+
+    const title = document.createElement('div');
+    title.className = 'rk-history-title';
+    title.textContent = '📊 Historial de la IA';
+    box.appendChild(title);
+    lines.forEach(text => {
+        const line = document.createElement('div');
+        line.textContent = text;
+        box.appendChild(line);
+    });
+}
+
+function loadAiHistory() {
+    if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_ai_history) return;
+    window.pywebview.api.get_ai_history().then(renderAiHistory).catch(() => {});
 }
 
 function initAiKey() {
@@ -88,14 +165,25 @@ function initAiKey() {
 
     btn.addEventListener('click', () => openAiKeyPanel(panel.style.display === 'none'));
 
+    const select = document.getElementById('aiModelSelect');
+    select.addEventListener('change', () => {
+        select.disabled = true;
+        document.getElementById('aiKeyStatusText').innerText = 'Cambiando de modelo...';
+        window.pywebview.api.set_ai_model(select.value)
+            .then(renderAiKeyStatus)
+            .catch(() => { select.disabled = false; });
+    });
+
     document.getElementById('aiKeySaveBtn').addEventListener('click', () => {
         const input = document.getElementById('aiKeyInput');
         const saveBtn = document.getElementById('aiKeySaveBtn');
         saveBtn.disabled = true;
-        window.pywebview.api.set_ai_api_key(input.value).then(ok => {
-            if (!ok) {
+        document.getElementById('aiKeyStatusText').innerText = 'Comprobando la key...';
+        window.pywebview.api.set_ai_api_key(input.value).then(result => {
+            if (!result || result.ok === false || result === false) {
                 saveBtn.disabled = false;
-                document.getElementById('aiKeyStatusText').innerText = 'Esa key no parece válida. Revisa que la pegaste completa.';
+                document.getElementById('aiKeyStatusText').innerText = (result && result.message)
+                    || 'Esa key no parece válida. Revisa que la pegaste completa.';
                 return;
             }
             input.value = '';
@@ -116,6 +204,7 @@ function openAiKeyPanel(open = true) {
     panel.style.display = open ? 'block' : 'none';
     if (open && window.pywebview && window.pywebview.api) {
         window.pywebview.api.get_ai_status(true).then(renderAiKeyStatus);
+        loadAiHistory();
     }
 }
 

@@ -64,7 +64,7 @@ class FakeLola:
                               {"name": "Malphite", "rank": 3, "winrate": 53.0, "tier": "S"},
                               {"name": "Jinx", "rank": 4, "winrate": 49.0, "tier": "B"}]}
 
-    def get_champion_counters(self, champ, lane):
+    def get_champion_matchups(self, champ, lane):
         return {"matchups": {"Zed": {"winrate": 44.0, "games": 800}} if champ == "Lux" else {}}
 
 

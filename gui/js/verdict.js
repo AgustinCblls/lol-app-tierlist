@@ -97,7 +97,7 @@ function renderDraftVerdict(v) {
         <div class="dv-lane ${l.is_me ? 'me' : ''}">
             <div class="dv-lane-name">${escapeHtml(l.lane_name)}${l.is_me ? ' (tú)' : ''}</div>
             <div class="dv-vs">${verdictChamp(l.ally, l.ally_inferred)}<span class="dv-x">vs</span>${verdictChamp(l.enemy, l.enemy_inferred)}</div>
-            <div class="dv-wr ${verdictClass(l.label)}">${l.winrate != null ? `${l.winrate}%` : '—'}<span>${escapeHtml(l.label)}</span></div>
+            <div class="dv-wr ${verdictClass(l.label)}" title="${(l.patches || []).length > 1 ? escapeHtml(`Combinando parches · ${patchCompareText(l.patches)}`) : ''}">${l.winrate != null ? `${l.winrate}%` : '—'}<span>${escapeHtml(l.label)}</span></div>
             ${notes[l.lane_name] ? `<div class="dv-note">✨ ${escapeHtml(notes[l.lane_name])}</div>` : ''}
         </div>`).join('');
     // Barra: -8 (muy en contra) a +8 (muy a favor)

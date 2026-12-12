@@ -46,6 +46,20 @@ const PICK_PART_TIPS = {
     you: 'Tu maestría y tu winrate reciente con él',
 };
 
+// El matchup contra tu rival de línea parche por parche: el winrate de los motivos los combina
+function pickPatchesHtml(c, full) {
+    const m = c && c.matchup;
+    if (!m || !m.patches || m.patches.length < 2) return '';
+    const tip = `Winrate de ${c.champion} contra ${m.opponent} en cada parche (${patchCompareText(m.patches)}). `
+        + `El ${m.winrate}% combina los parches: al empezar uno nuevo pesan más los anteriores y, `
+        + 'a medida que el actual junta partidas, pasa a mandar él.';
+    const parts = m.patches.map(p => full
+        ? `<b>${escapeHtml(p.patch)}</b> ${Number(p.winrate).toFixed(1)}% (${escapeHtml(shortGames(p.games))})`
+        : `<b>${escapeHtml(p.patch)}</b> ${Number(p.winrate).toFixed(1)}%`);
+    const head = full ? `📊 vs ${escapeHtml(m.opponent)} por parche: ` : '📊 ';
+    return `<div class="pk-patches" title="${escapeHtml(tip)}">${head}${parts.join(' · ')}</div>`;
+}
+
 function pickBreakdownHtml(c, opponent) {
     const parts = (c && c.breakdown) || {};
     const chips = ['meta', 'matchup', 'blind', 'team', 'you']
@@ -112,6 +126,7 @@ function pickBestHtml(a) {
                 <div class="pk-best-label">${label}</div>
                 <div class="pk-best-name">${escapeHtml(entry.champion)} ${wr}</div>
                 ${reason ? `<div class="pk-best-reason">${escapeHtml(reason)}</div>` : ''}
+                ${pickPatchesHtml(entry, true)}
                 ${pickBreakdownHtml(entry, opponent)}
                 ${ai && ai.summary ? `<div class="pk-best-summary">${escapeHtml(ai.summary)}</div>` : ''}
                 ${status}
@@ -132,6 +147,7 @@ function pickRow(c, ai, role, opponent, canHover) {
                 <div class="pk-name">${ai ? `<span class="pk-ai-rank">✨${ai.rank}</span>` : ''}${escapeHtml(c.champion)}
                     <span class="pk-wr">${wr}${c.tier ? ` · ${escapeHtml(c.tier)}` : ''}</span></div>
                 <div class="pk-reasons">${(c.reasons || []).map(r => `<span>${escapeHtml(r)}</span>`).join('')}</div>
+                ${pickPatchesHtml(c, false)}
                 ${pickBreakdownHtml(c, opponent)}
                 ${ai && ai.reason ? `<div class="pk-ai-reason">✨ ${escapeHtml(ai.reason)}</div>` : ''}
             </div>
@@ -206,10 +222,15 @@ function pickDraftLine(a) {
     } else if (a.lane_mode === 'blind' && !a.my_locked && !a.frozen) {
         lane = 'Tu rival de línea aún no eligió: <span class="pk-blind">eliges a ciegas</span>';
     }
+    const patches = a.data_patches || [];
+    const data = patches.length > 1
+        ? `<span class="pk-muted pk-data" title="${escapeHtml(`Los winrates de matchups combinan el parche ${patches[0]} con los anteriores: al empezar un parche nuevo pesan más los anteriores (con pocas partidas, el actual dice poco) y, a medida que el actual junta partidas, pasa a mandar él.`)}">📊 Matchups: ${patches.map(escapeHtml).join(' + ')}</span>`
+        : '';
     return [
         lane,
         a.enemies.length ? `Rivales: <strong>${a.enemies.map(escapeHtml).join(', ')}</strong>` : 'Los rivales aún no eligieron',
         a.allies_picked.length ? `Aliados: ${a.allies_picked.map(escapeHtml).join(', ')}` : '',
+        data,
     ].filter(Boolean).join(' · ');
 }
 

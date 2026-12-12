@@ -50,6 +50,7 @@ function initMatchupSearch() {
 
             const diffClass = `diff-${m.diff_level}`;
             const wrPercent = m.winrate;
+            const patches = m.patches || [];   // con 2+ parches el winrate es el combinado
             const enemyWr = (100 - wrPercent).toFixed(2);
             const mySlug = m.my_champion.toLowerCase().replace(/[^a-z0-9]/g, '');
             const enemySlug = m.enemy_champion.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -102,12 +103,13 @@ function initMatchupSearch() {
                     <div class="matchup-wr-bar-container">
                         <div class="matchup-wr-labels">
                             <span style="color: #22c55e;">${escapeHtml(m.my_champion)}: ${wrPercent}%</span>
-                            <span style="color: #94a3b8; font-size: 11px;">${m.games.toLocaleString()} partidas analizadas</span>
+                            <span style="color: #94a3b8; font-size: 11px;">${m.games.toLocaleString()} partidas analizadas${patches.length > 1 ? ` en ${patches.length} parches` : ''}</span>
                             <span style="color: #ef4444;">${escapeHtml(m.enemy_champion)}: ${enemyWr}%</span>
                         </div>
                         <div class="wr-progress-bar">
                             <div class="wr-progress-fill" style="width: ${wrPercent}%;"></div>
                         </div>
+                        ${patches.length > 1 ? `<div style="font-size: 11px; color: #94a3b8; margin-top: 8px;" title="El ${wrPercent}% combina los parches: al empezar uno nuevo pesan más los anteriores y, a medida que el actual junta partidas, pasa a mandar él.">📊 ${escapeHtml(m.my_champion)} por parche: ${escapeHtml(patchCompareText(patches))}</div>` : ''}
                     </div>
 
                     <div class="matchup-tip-box" style="margin-top: 18px;">
@@ -155,39 +157,12 @@ function initMatchupSearch() {
             emptyStateCounters.style.display = 'none';
             resultContentCounters.style.display = 'block';
 
-            const worstHtml = (data.worst || []).map(c => `
-                <div class="counter-card-item" data-action="compare" data-my-champ="${escapeHtml(data.champion)}" data-enemy-champ="${escapeHtml(c.name)}">
-                    <div class="counter-item-info">
-                        <img class="counter-avatar" src="${escapeHtml(c.avatar_url)}" onerror="this.style.display='none'">
-                        <div>
-                            <div style="font-weight: 700; color: #fff; font-size: 13px;">${escapeHtml(c.name)}</div>
-                            <div style="font-size: 11px; color: #94a3b8;">${c.games.toLocaleString()} partidas</div>
-                        </div>
-                    </div>
-                    <div class="counter-item-stats">
-                        <div style="color: #ef4444; font-weight: 800; font-size: 14px;">${c.winrate}% WR</div>
-                        <div style="font-size: 11px; color: #f87171;">Counter Fuerte</div>
-                    </div>
-                </div>
-            `).join('');
-
-            const bestHtml = (data.best || []).map(c => `
-                <div class="counter-card-item" data-action="compare" data-my-champ="${escapeHtml(data.champion)}" data-enemy-champ="${escapeHtml(c.name)}">
-                    <div class="counter-item-info">
-                        <img class="counter-avatar" src="${escapeHtml(c.avatar_url)}" onerror="this.style.display='none'">
-                        <div>
-                            <div style="font-weight: 700; color: #fff; font-size: 13px;">${escapeHtml(c.name)}</div>
-                            <div style="font-size: 11px; color: #94a3b8;">${c.games.toLocaleString()} partidas</div>
-                        </div>
-                    </div>
-                    <div class="counter-item-stats">
-                        <div style="color: #22c55e; font-weight: 800; font-size: 14px;">${c.winrate}% WR</div>
-                        <div style="font-size: 11px; color: #4ade80;">Presa Fácil</div>
-                    </div>
-                </div>
-            `).join('');
+            const worstHtml = (data.worst || []).map(c => counterExplorerCard(data.champion, c, false)).join('');
+            const bestHtml = (data.best || []).map(c => counterExplorerCard(data.champion, c, true)).join('');
+            const patchNames = (data.patches || []).map(p => p.patch);
 
             resultContentCounters.innerHTML = `
+                ${patchNames.length > 1 ? `<div style="font-size: 11px; color: #94a3b8; margin-bottom: 10px;">📊 Winrate de ${escapeHtml(data.champion)} combinando los parches ${escapeHtml(patchNames.join(' + '))}: al empezar un parche pesan más los anteriores. Debajo de cada rival, lo de cada parche.</div>` : ''}
                 <div class="counters-grid">
                     <div class="counter-column">
                         <div class="counter-col-header">
@@ -228,6 +203,27 @@ function initMatchupSearch() {
             if (e.key === 'Enter') handleSearchCounters();
         });
     }
+}
+
+// Tarjeta de un rival en el explorador de counters: winrate combinando parches y lo de cada parche
+function counterExplorerCard(champion, c, good) {
+    const patches = c.patches || [];
+    const tip = patches.length > 1 ? `${champion} vs ${c.name} por parche: ${patchCompareText(patches)}` : '';
+    return `
+        <div class="counter-card-item" data-action="compare" data-my-champ="${escapeHtml(champion)}" data-enemy-champ="${escapeHtml(c.name)}"${tip ? ` title="${escapeHtml(tip)}"` : ''}>
+            <div class="counter-item-info">
+                <img class="counter-avatar" src="${escapeHtml(c.avatar_url)}" onerror="this.style.display='none'">
+                <div>
+                    <div style="font-weight: 700; color: #fff; font-size: 13px;">${escapeHtml(c.name)}</div>
+                    <div style="font-size: 11px; color: #94a3b8;">${c.games.toLocaleString()} partidas${patches.length > 1 ? ` en ${patches.length} parches` : ''}</div>
+                    ${patches.length > 1 ? `<div style="font-size: 10px; color: #64748b;">📊 ${escapeHtml(patchCompareText(patches, false))}</div>` : ''}
+                </div>
+            </div>
+            <div class="counter-item-stats">
+                <div style="color: ${good ? '#22c55e' : '#ef4444'}; font-weight: 800; font-size: 14px; white-space: nowrap;">${c.winrate}% WR</div>
+                <div style="font-size: 11px; color: ${good ? '#4ade80' : '#f87171'};">${good ? 'Presa Fácil' : 'Counter Fuerte'}</div>
+            </div>
+        </div>`;
 }
 
 // Utilidad para cambiar directamente a la comparación 1v1 desde un counter

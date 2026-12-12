@@ -287,7 +287,17 @@
     white-space: nowrap;
 }
 .gp-change.new { color: #c4b5fd; background: rgba(167, 139, 250, 0.12); }
+.gp-change.fixed { color: #86efac; background: rgba(34, 197, 94, 0.12); }
+.gp-change.swap { color: #93c5fd; background: rgba(59, 130, 246, 0.12); }
+.gp-warn { display: block; font-size: 11px; color: #fca5a5; margin-top: 2px; }
 .gp-usual { font-size: 11px; color: #94a3b8; margin: 2px 0 4px; }
+.gp-build-sub.gp-muted { color: #64748b; }
+/* Otras opciones habituales de Lolalytics, debajo de la build */
+.gp-options { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 6px 12px; margin-bottom: 4px; }
+.gp-option { display: flex; align-items: center; gap: 8px; font-size: 11px; color: #94a3b8; min-width: 0; }
+.gp-option .gp-item-img { width: 28px; height: 28px; }
+.gp-option strong { display: block; color: #e2e8f0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gp-option > div { min-width: 0; }
 
 /* ---- Vista nueva: resumen, línea de tiempo y curva de fuerza ---- */
 .gp-view-switch { display: inline-flex; border: 1px solid #4c3d8f; border-radius: 8px; overflow: hidden; }

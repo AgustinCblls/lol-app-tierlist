@@ -59,7 +59,7 @@ class LaneLola:
     def get_tierlist(self, lane):
         return {"champions": TIERS.get(lane, [])}
 
-    def get_champion_counters(self, champ, lane):
+    def get_champion_matchups(self, champ, lane):
         self.calls.append((champ, lane))
         return {"matchups": PAGES.get((champ, lane), {})}
 
@@ -70,12 +70,12 @@ class AsyncLola(LaneLola):
         super().__init__()
         self.cache = {}
 
-    def cached_champion_counters(self, champ, lane):
+    def cached_champion_matchups(self, champ, lane):
         return self.cache.get((champ, lane))
 
-    def get_champion_counters(self, champ, lane):
+    def get_champion_matchups(self, champ, lane):
         time.sleep(0.05)
-        data = super().get_champion_counters(champ, lane)
+        data = super().get_champion_matchups(champ, lane)
         self.cache[(champ, lane)] = data
         return data
 
@@ -111,6 +111,26 @@ def test_counter_column_when_lane_opponent_picked():
     assert advice["best"]["champion"] == "Lux" and advice["lane_pending"] is False
 
 
+def test_counter_column_compares_each_patch_from_my_side():
+    """La página es la de Zed: lo de cada parche se da vuelta (el winrate de Malphite contra él)."""
+    class PatchLola(LaneLola):
+        def get_champion_matchups(self, champ, lane):
+            data = super().get_champion_matchups(champ, lane)
+            if champ == "Zed":
+                data = {"matchups": {**data["matchups"], "Malphite": {
+                    "winrate": 44.0, "games": 1900, "change": {"patch": "16.24", "points": -3.0},
+                    "patches": [{"patch": "16.24", "winrate": 41.0, "games": 900},
+                                {"patch": "16.23", "winrate": 45.0, "games": 8000}]}}}
+            return data
+    advice = PickAdvisor(LCU(), PatchLola()).analyze(draft([238]))     # Zed
+    malph = next(c for c in advice["lane"] if c["champion"] == "Malphite")
+    assert malph["matchup"]["opponent"] == "Zed" and malph["matchup"]["winrate"] == 56.0
+    assert malph["matchup"]["patches"] == [{"patch": "16.24", "winrate": 59.0, "games": 900},
+                                           {"patch": "16.23", "winrate": 55.0, "games": 8000}]
+    assert "↑ mejor en 16.24 (+3.0)" in malph["reasons"]                # a Zed le va peor: a Malphite, mejor
+    assert advice["data_patches"] == ["16.24", "16.23"]
+
+
 def test_safe_column_when_picking_blind():
     advice = PickAdvisor(LCU(), LaneLola()).analyze(draft([222]))     # Jinx: tu rival de mid aún no eligió
     assert advice["lane_mode"] == "blind" and advice["lane_opponent"] is None
@@ -140,7 +160,7 @@ def test_lane_data_loads_in_background_and_ai_waits_for_it():
 
 def test_failed_counter_pages_are_not_retried_every_refresh():
     class Broken(LaneLola):
-        def get_champion_counters(self, champ, lane):
+        def get_champion_matchups(self, champ, lane):
             self.calls.append((champ, lane))
             raise ValueError("Lolalytics caído")
     lola = Broken()

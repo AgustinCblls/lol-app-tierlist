@@ -216,6 +216,15 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- Tarjeta: perfil de counters del campeón (Lolalytics) -->
+                <div class="build-card bc-card" id="buildCountersCard">
+                    <div class="card-title">
+                        <span id="bcTitle">⚔️ Counters</span>
+                        <span class="bc-sub" id="bcSub"></span>
+                    </div>
+                    <div id="bcBody"></div>
+                </div>
             </div>
 
             <div class="empty-state" id="buildEmptyState">
@@ -232,20 +241,26 @@
                     <p style="font-size: 12px; color: #94a3b8;" id="scoutPhaseSubtitle">Monitoreando Selección de Campeones y Pantalla de Carga...</p>
                 </div>
                 <div style="display: flex; gap: 8px;">
-                    <button class="rk-btn" id="aiKeyBtn" title="Configurar la IA de la estrategia (Gemini o Claude)">🧠 IA</button>
+                    <button class="rk-btn" id="aiKeyBtn" title="Configurar la IA (Claude o Gemini): keys, modelo e historial">🧠 IA</button>
                     <button class="rk-btn" id="riotKeyBtn" title="Configurar la API key de Riot">🔑 Riot API</button>
                     <button class="btn-primary" style="width: auto; padding: 8px 18px;" id="refreshLobbyBtn">Actualizar Partida</button>
                 </div>
             </div>
 
-            <!-- Configuración de la IA de la estrategia (Gemini o Claude) -->
+            <!-- Configuración de la IA (Claude o Gemini): keys, modelo e historial de resultados -->
             <div id="aiKeyPanel" class="rk-panel" style="display: none;">
                 <div class="rk-status" id="aiKeyStatusText">Comprobando...</div>
+                <div class="rk-keys" id="aiKeysText"></div>
                 <div class="rk-form">
-                    <input type="password" id="aiKeyInput" placeholder="API key de Gemini o de Anthropic (sk-ant-...)" autocomplete="off">
+                    <label class="rk-label" for="aiModelSelect">Modelo</label>
+                    <select id="aiModelSelect" class="rk-select" disabled></select>
+                </div>
+                <div class="rk-form">
+                    <input type="password" id="aiKeyInput" placeholder="Pega la key de Claude (sk-ant-...) o la de Gemini: la app reconoce cuál es" autocomplete="off">
                     <button class="gp-btn" id="aiKeySaveBtn">Guardar</button>
                 </div>
-                <div class="rk-help">Con ella, al llegar a la selección de campeones la IA escribe un plan para tu partida. La key de Gemini se crea gratis en aistudio.google.com (con límites de uso); la de Claude en console.anthropic.com (de pago). Se guarda solo en tu config.json local.</div>
+                <div class="rk-help">La IA recomienda picks y analiza el draft en la selección de campeones, y escribe la estrategia en la pantalla de carga. La key de Gemini se crea gratis en aistudio.google.com (con límites de uso). La de Claude, en console.anthropic.com → API Keys después de cargar saldo (de pago; no hace falta instalar nada). Las keys se guardan solo en tu config.json local.</div>
+                <div class="rk-history" id="aiHistory"></div>
             </div>
 
             <!-- Configuración de la API key de Riot -->

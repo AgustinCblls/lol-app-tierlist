@@ -136,8 +136,9 @@ function refreshLobby(force = false) {
                         <span style="color: #f43f5e;">${escapeHtml(m.enemy_champion)}</span>
                         <img src="https://cdn5.lolalytics.com/champx46/${enemySlug}.webp" style="width: 32px; height: 32px; border-radius: 6px;" onerror="this.style.display='none'">
                     </div>
-                    <span style="color: ${wrColor}; font-size: 14px; margin-left: 16px;">${m.winrate}% Winrate (${m.games.toLocaleString()} partidas)</span>
+                    <span style="color: ${wrColor}; font-size: 14px; margin-left: 16px;">${m.winrate}% Winrate (${m.games.toLocaleString()} partidas${(m.patches || []).length > 1 ? ` en ${m.patches.length} parches` : ''})</span>
                 </div>
+                ${(m.patches || []).length > 1 ? `<div style="font-size: 11px; color: #94a3b8; margin: -6px 0 10px;" title="El ${m.winrate}% combina los parches: al empezar uno nuevo pesan más los anteriores y, a medida que el actual junta partidas, pasa a mandar él.">📊 Por parche: ${escapeHtml(patchCompareText(m.patches))}</div>` : ''}
                 <div class="matchup-tip-box">
                     <strong>💡 Consejo Táctico:</strong> ${m.tip}
                     ${counterItemsHtml}
@@ -163,12 +164,13 @@ function refreshLobby(force = false) {
                 </div>
                 <div style="display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px;">
                     ${cs.counters.map(c => `
-                        <div class="counter-card-item" style="padding: 6px 12px; flex: 1 1 auto; max-width: 220px;" data-action="open-build" data-champ="${escapeHtml(c.name)}">
+                        <div class="counter-card-item" style="padding: 6px 12px; flex: 1 1 auto; max-width: 220px;" data-action="open-build" data-champ="${escapeHtml(c.name)}"
+                             title="${escapeHtml(`Winrate de ${c.name} contra ${cs.enemy_champion} combinando parches${(c.patches || []).length ? ` · ${patchCompareText(c.patches)}` : ''}`)}">
                             <div class="counter-item-info">
                                 <img src="${escapeHtml(c.avatar_url)}" style="width: 26px; height: 26px; border-radius: 6px;">
                                 <strong style="font-size: 12px; color: #fff;">${escapeHtml(c.name)}</strong>
                             </div>
-                            <span style="color: #22c55e; font-weight: 700; font-size: 12px;">${c.winrate}%</span>
+                            <span style="color: #22c55e; font-weight: 700; font-size: 12px;">${c.winrate}% vs ${escapeHtml(cs.enemy_champion)}</span>
                         </div>
                     `).join('')}
                 </div>

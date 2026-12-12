@@ -9,6 +9,7 @@ from typing import Dict, Any, List, Optional
 
 import webview
 
+from ai_history import AIHistory
 from app_logging import setup_logging
 from cache import TTLCache
 from config import set_setting
@@ -49,9 +50,13 @@ class AppAPI:
         self._scout = ScoutService(lcu=self._lcu, lolalytics=self._lolalytics)
         self._profile_service = ProfileService(self._lcu)
         self._postgame_service = PostGameService(self._lcu)
+        # Cada consejo de la IA queda guardado con su modelo; al terminar la partida se le suma el resultado
+        self._ai_history = AIHistory()
+        self._ai_history_checked = 0.0
         # La IA parte de la build de Lolalytics de tu campeón para recomendar objetos según los rivales
         self._game_plan = GamePlanService(
-            build_provider=lambda champ, role: self._lolalytics.get_champion_build(champ, lane=normalize_lane(role)))
+            build_provider=lambda champ, role: self._lolalytics.get_champion_build(champ, lane=normalize_lane(role)),
+            history=self._ai_history)
         # Último resultado del scouting: la estrategia se genera a partir de él sin volver a escanear
         self._last_scout: Optional[Dict[str, Any]] = None
         self._last_plan: Optional[Dict[str, Any]] = None
@@ -265,9 +270,84 @@ class AppAPI:
         """Obtiene el análisis de enfrentamiento directo entre dos campeones."""
         return self._lolalytics.get_matchup_analysis(my_champion, enemy_champion, lane or None)
 
+    COUNTER_EXPLORER_SIZE = 5        # rivales en cada lista del explorador de counters (pestaña Matchups)
+
     def get_champion_counters(self, champion_name: str, lane: str = "") -> Dict[str, Any]:
-        """Obtiene la lista de los mejores y peores enfrentamientos (counters) de un campeón."""
-        return self._lolalytics.get_champion_counters(champion_name, lane or None)
+        """
+        Explorador de counters de la pestaña Matchups: los rivales que más le ganan (worst) y a los que más les
+        gana (best), con el winrate combinando parches y lo de cada parche. Sin línea, la de Lolalytics por
+        defecto, igual que la comparación 1v1 (así las dos usan las mismas páginas descargadas).
+        """
+        profile = self._counter_profile(champion_name, normalize_lane(lane))
+        if profile["status"] != "ok":
+            raise RuntimeError(profile["message"])
+
+        def entry(r):
+            return {"name": r["name"], "avatar_url": r["avatar_url"], "winrate": r["combined"],
+                    "games": r["total_games"], "current_winrate": r["winrate"], "patches": r["patches"]}
+        size = self.COUNTER_EXPLORER_SIZE
+        return {"champion": champion_name, "patch": profile["patch"], "patches": profile["patches"],
+                "worst": [entry(r) for r in profile["worst"][:size]],
+                "best": [entry(r) for r in profile["best"][:size]]}
+
+    COUNTER_PROFILE_SIZE = 8         # rivales en «le gana» y «le cuesta»
+    COUNTER_PROFILE_MIN_GAMES = 100  # partidas (efectivas, combinando parches) mínimas para esas listas...
+    COUNTER_PROFILE_MIN_SHARE = 0.003  # ...y al menos el 0,3% de las partidas de la línea en esos parches (deja
+                                       # fuera los picks rarísimos, como Ziggs support, que tienen pocas partidas)
+
+    def get_champion_counter_profile(self, champion_name: str, lane: str = "") -> Dict[str, Any]:
+        """
+        Perfil de counters para la pestaña de builds: los rivales de la línea contra los que más gana y más
+        pierde (winrate combinando el parche actual con los anteriores, con partidas suficientes) y la tabla
+        completa: el combinado, lo de cada parche y las columnas de Lolalytics del actual (WR vs, WR de todos
+        contra ese rival, Δ1, Δ2 y partidas). Sin línea concreta se usa la principal del campeón.
+        """
+        lane = normalize_lane(lane)
+        if not lane:
+            try:
+                roles = self._lolalytics.get_champion_viable_roles(champion_name) or []
+            except Exception:
+                log.exception("Sin roles viables de %s", champion_name)
+                roles = []
+            lane = normalize_lane(roles[0]) if roles else None
+        return self._counter_profile(champion_name, lane)
+
+    def _counter_profile(self, champion_name: str, lane: Optional[str]) -> Dict[str, Any]:
+        """get_champion_counter_profile con la línea ya decidida (None: la de Lolalytics por defecto)."""
+        try:
+            data = self._lolalytics.get_champion_matchups(champion_name, lane)
+        except Exception:
+            log.exception("Error obteniendo los counters de %s", champion_name)
+            return {"status": "error", "message": f"No se pudieron cargar los counters de {champion_name}."}
+        try:   # la página del parche actual (ya en caché): Δ1, Δ2 y WR de todos solo existen ahí
+            current = {r["name"]: r for r in self._lolalytics.get_champion_counters(champion_name, lane).get("rows") or []
+                       if r.get("name")}
+        except Exception:
+            current = {}   # parche recién salido: aún sin datos del actual
+
+        matchups = data.get("matchups") or {}
+        # Los picks rarísimos (como Ziggs support) se dejan fuera de las listas por su parte de las partidas
+        total = sum(m.get("total_games") or 0 for m in matchups.values())
+        min_share_games = round(total * self.COUNTER_PROFILE_MIN_SHARE)
+        rows = []
+        for name, m in matchups.items():
+            cur = current.get(name) or {}
+            slug = cur.get("slug") or m.get("slug") or "".join(ch for ch in name.lower() if ch.isalnum())
+            rows.append({
+                "name": name, "slug": slug, "avatar_url": f"https://cdn5.lolalytics.com/champx46/{slug}.webp",
+                "combined": m["winrate"], "combined_games": m["games"], "total_games": m.get("total_games") or 0,
+                "patches": m.get("patches") or [], "change": m.get("change"),
+                "winrate": cur.get("winrate"), "all_winrate": cur.get("all_winrate"), "delta1": cur.get("delta1"),
+                "delta2": cur.get("delta2"), "games": cur.get("games") or 0,
+                "reliable": m["games"] >= self.COUNTER_PROFILE_MIN_GAMES and (m.get("total_games") or 0) >= min_share_games,
+            })
+        reliable = [r for r in rows if r["reliable"]] or rows
+        size = self.COUNTER_PROFILE_SIZE
+        return {"status": "ok", "champion": champion_name, "lane": lane, "patch": data.get("patch"),
+                "patches": data.get("patches") or [], "min_games": self.COUNTER_PROFILE_MIN_GAMES,
+                "best": sorted(reliable, key=lambda r: -r["combined"])[:size],
+                "worst": sorted(reliable, key=lambda r: r["combined"])[:size],
+                "rows": sorted(rows, key=lambda r: -r["total_games"])}
 
     # ------------------------------------------------- runas e Item Sets
 
@@ -689,6 +769,8 @@ class AppAPI:
             blocks.append({"type": "Orden de compra (IA)" if ordered else "Core (IA)", "items": [entry(i) for i in order]})
         if items.get("situational"):
             blocks.append({"type": f"Situacionales vs {enemies}"[:120], "items": [entry(i) for i in items["situational"]]})
+        if items.get("options"):
+            blocks.append({"type": "Otras opciones habituales (Lolalytics)", "items": [entry(i) for i in items["options"]]})
         title_prefix = f"IA - {champ}"
         ok = self._lcu.inject_custom_item_set(champ, self._lcu.get_champion_id(champ) or 0,
                                               title_prefix, f"{title_prefix} vs {enemies}"[:75], blocks)
@@ -810,10 +892,13 @@ class AppAPI:
                 self._verdict_local, self._verdict_ai = {}, {}
             verdict = self._verdict_local.get(key)
         if verdict is None:
+            # Las habilidades de los 10 (para la IA) se descargan mientras se calcula el veredicto local
+            champions = [p.get("champion_name") for p in draft["allies"] + draft["enemies"] if p.get("champion_name")]
+            threading.Thread(target=self._prefetch_kits, args=(champions,), daemon=True, name="kits").start()
             try:
                 verdict = analyze_draft(
                     draft,
-                    lambda champ, lane: self._lolalytics.get_champion_counters(champ, lane).get("matchups") or {},
+                    lambda champ, lane: self._lolalytics.get_champion_matchups(champ, lane).get("matchups") or {},
                     self._scout._lane_pickrate)
             except Exception:
                 log.exception("Error calculando el veredicto del draft")
@@ -842,6 +927,14 @@ class AppAPI:
             self._last_verdict = {**verdict, "ai": result["ai"] or result.get("ai_previous")}
         self._remember_draft("verdict", result, session_id, verdict["game_key"])
         return result
+
+    @staticmethod
+    def _prefetch_kits(champions: List[str]) -> None:
+        """Adelanta la descarga de habilidades para la IA; si falla, la consulta las pide igual (o va sin ellas)."""
+        try:
+            get_ddragon().champion_kits(champions)
+        except Exception as e:
+            log.debug("No se pudieron adelantar las habilidades: %s", e)
 
     # ------------------------------------------- draft guardado con la partida
 
@@ -920,26 +1013,94 @@ class AppAPI:
         return None
 
     def get_ai_status(self, validate: bool = False) -> Dict[str, Any]:
-        """Estado de la IA de la estrategia (proveedor, modelo y si la key funciona)."""
+        """Estado de la IA (proveedor, modelo, si la key funciona, qué keys hay y los modelos para elegir)."""
         try:
             return self._game_plan.status(validate=validate)
         except Exception:
             log.exception("Error comprobando la API key de IA")
             return {"configured": self._game_plan.is_configured(), "provider": None, "model": None, "valid": None}
 
-    def set_ai_api_key(self, api_key: str) -> bool:
+    def set_ai_model(self, model_id: str) -> Dict[str, Any]:
+        """Cambia el modelo de IA (y con él el proveedor) desde el panel «🧠 IA»."""
+        try:
+            return self._game_plan.select_model(str(model_id or ""))
+        except Exception:
+            log.exception("Error cambiando el modelo de IA")
+            return {**self.get_ai_status(), "ok": False, "message": "No se pudo cambiar el modelo."}
+
+    # Como mucho una lectura del historial de partidas por minuto para cerrar consultas de la IA
+    AI_HISTORY_CHECK_SECONDS = 60
+
+    def get_ai_history(self) -> Dict[str, Any]:
+        """Resumen del historial de la IA: partidas con sus consejos, victorias y por modelo."""
+        try:
+            self._resolve_ai_history(force=True)
+            summary = self._ai_history.summary()
+            for stats in summary["by_model"]:
+                stats["name"] = GamePlanService.model_name(stats["model"])
+            return {"status": "ok", **summary}
+        except Exception:
+            log.exception("Error leyendo el historial de la IA")
+            return {"status": "error"}
+
+    def _resolve_ai_history_safe(self) -> None:
+        try:
+            self._resolve_ai_history()
+        except Exception:
+            log.exception("Error actualizando el historial de la IA")
+
+    def _resolve_ai_history(self, force: bool = False) -> None:
+        """Busca en el historial del cliente cómo terminaron las partidas de las consultas pendientes."""
+        if not force and time.time() - self._ai_history_checked < self.AI_HISTORY_CHECK_SECONDS:
+            return
+        self._ai_history_checked = time.time()
+        if not self._ai_history.pending():
+            return
+        games = self._recent_games()
+        if games:
+            resolved = self._ai_history.resolve(games)
+            if resolved:
+                log.info("Historial de la IA: %s consultas con resultado", resolved)
+
+    def _recent_games(self, count: int = 20) -> Optional[List[Dict[str, Any]]]:
+        """Últimas partidas del historial del cliente (para el historial de la IA); None si no se pudo leer."""
+        if not (self._lcu.session and self._lcu.port) and not self._lcu.connect():
+            return None
+        me = self._lcu.get_current_summoner() or {}
+        puuid = me.get("puuid")
+        if not puuid:
+            return None
+        data = self._lcu.request("GET", f"/lol-match-history/v1/products/lol/{puuid}/matches"
+                                        f"?begIndex=0&endIndex={count}")
+        if not isinstance(data, dict):
+            return None
+        dd = get_ddragon()
+        games = []
+        for g in (data.get("games") or {}).get("games") or []:
+            participants = g.get("participants") or []
+            identity = next((i for i in g.get("participantIdentities") or []
+                             if (i.get("player") or {}).get("puuid") == puuid), None)
+            # El historial del cliente suele traer solo al jugador consultado (participants[0])
+            local = next((p for p in participants if identity and p.get("participantId") == identity.get("participantId")),
+                         participants[0] if participants else None)
+            if not local or not g.get("gameCreation"):
+                continue
+            games.append({"game_id": g.get("gameId"), "created": g["gameCreation"] / 1000,
+                          "duration": g.get("gameDuration") or 0, "queue": g.get("queueId"),
+                          "champion": dd.champion_name(local.get("championId")),
+                          "win": bool((local.get("stats") or {}).get("win"))})
+        return games
+
+    def set_ai_api_key(self, api_key: str) -> Dict[str, Any]:
         """
-        Guarda una API key de IA en la configuración de usuario (APPDATA; persiste al recompilar).
-        Las de Anthropic empiezan por 'sk-ant-'; cualquier otra se trata como key de Gemini.
+        Guarda una API key de IA en la configuración de usuario (APPDATA; persiste al recompilar). Se reconoce
+        de qué proveedor es y se comprueba antes de guardarla: {"ok", "provider"} o {"ok": False, "message"}.
         """
-        api_key = (api_key or "").strip()
-        if len(api_key) < 20 or any(c.isspace() for c in api_key):
-            return False
-        provider = "claude" if api_key.startswith("sk-ant-") else "gemini"
-        set_setting("anthropic_api_key" if provider == "claude" else "gemini_api_key", api_key)
-        set_setting("ai_provider", provider)
-        log.info("API key de %s guardada en config.json", provider)
-        return True
+        try:
+            return self._game_plan.save_key(api_key)
+        except Exception:
+            log.exception("Error guardando la API key de IA")
+            return {"ok": False, "message": "No se pudo guardar la key."}
 
     def get_user_profile(self) -> Dict[str, Any]:
         """
@@ -961,6 +1122,8 @@ class AppAPI:
         result = self._postgame_service.analyze_last_game(force=force)
         if result.get("status") == "ready":
             self._postgame_snapshot.save(result)
+            # La partida ya está en el historial: se le asigna el resultado a los consejos de la IA
+            threading.Thread(target=self._resolve_ai_history_safe, daemon=True, name="ai-history").start()
             return result
         snapshot = self._postgame_snapshot.load()
         if snapshot and result.get("status") == "disconnected":

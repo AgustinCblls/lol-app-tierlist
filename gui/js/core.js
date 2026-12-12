@@ -67,6 +67,19 @@ function escapeHtml(value) {
         .replace(/'/g, '&#39;');
 }
 
+// Partidas en corto: 950, 4,1k, 16k
+function shortGames(n) {
+    n = Number(n) || 0;
+    if (n >= 10000) return `${Math.round(n / 1000)}k`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1).replace('.', ',')}k`;
+    return String(n);
+}
+
+// Un matchup en cada parche: [{patch, winrate, games}] -> "16.24 50.7% (1,1k) · 16.23 49.5% (16k)"
+function patchCompareText(patches, withGames = true) {
+    return (patches || []).map(p => `${p.patch} ${Number(p.winrate).toFixed(1)}%${withGames ? ` (${shortGames(p.games)})` : ''}`).join(' · ');
+}
+
 // Clics en tarjetas generadas dinámicamente: el campeón viaja en atributos data-* en vez de
 // armarse dentro de un onclick, así funcionan los nombres con apóstrofe (Kai'Sa, Cho'Gath...)
 function initDelegatedActions() {

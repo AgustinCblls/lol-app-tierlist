@@ -57,6 +57,8 @@ def fake_ddragon(tmp_path, monkeypatch):
     """Data Dragon con datos fijos y sin red (get_ddragon no lanza la descarga en segundo plano)."""
     dd = ddragon.DataDragon(cache_dir=str(tmp_path / "ddragon"))
     dd._set_data(FAKE_DDRAGON)
+    # Las habilidades de los campeones no se descargan: los tests que las usan ponen las suyas
+    monkeypatch.setattr(dd, "_fetch_kit", lambda folder: None)
     monkeypatch.setattr(ddragon, "_instance", dd)
     # Las cachés y la configuración de la app van a una carpeta temporal, y nunca se migra
     # la config.json real del usuario (con sus API keys) a los tests

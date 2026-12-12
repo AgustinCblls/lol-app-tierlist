@@ -90,7 +90,7 @@ def make_api(sess, ai_result):
     api._verdict_local, api._verdict_ai, api._verdict_pending = {}, {}, set()
     api._verdict_session, api._verdict_auto_done, api._last_verdict = None, False, None
     api._lcu = SimpleNamespace(get_champ_select_session=lambda: sess[0])
-    api._lolalytics = SimpleNamespace(get_champion_counters=lambda c, l: {"matchups": counters(c, l)})
+    api._lolalytics = SimpleNamespace(get_champion_matchups=lambda c, l: {"matchups": counters(c, l)})
     api._scout = SimpleNamespace(_lane_pickrate=lambda c, l: PICKRATE.get((c, l), 0.0))
     calls = []
     api._game_plan = SimpleNamespace(is_configured=lambda: True,

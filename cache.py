@@ -16,12 +16,20 @@ log = logging.getLogger(__name__)
 
 
 class TTLCache:
-    def __init__(self, ttl_seconds: float, max_entries: int = 500, path: Optional[str] = None):
+    def __init__(self, ttl_seconds: float, max_entries: int = 500, path: Optional[str] = None,
+                 save_delay: float = 0.0):
+        """
+        save_delay: segundos que se espera antes de guardar en disco, para juntar en una sola escritura
+        las ráfagas de set() (0 = guardar en cada set).
+        """
         self.ttl = ttl_seconds
         self.max_entries = max_entries
         self.path = path
+        self.save_delay = save_delay
         self._lock = threading.Lock()
         self._data: "OrderedDict[str, tuple]" = OrderedDict()  # clave -> (expira_en, valor)
+        self._save_timer: Optional[threading.Timer] = None
+        self._dirty = False   # hay cambios sin guardar (solo con save_delay)
         self._load()
 
     def get(self, key: str) -> Optional[Any]:
@@ -36,13 +44,31 @@ class TTLCache:
             self._data.move_to_end(key)
             return value
 
-    def set(self, key: str, value: Any) -> None:
+    def set(self, key: str, value: Any, ttl: Optional[float] = None) -> None:
+        """Guarda value; ttl (segundos) cambia la caducidad de esta entrada (por defecto, la de la caché)."""
         with self._lock:
-            self._data[key] = (time.time() + self.ttl, value)
+            self._data[key] = (time.time() + (self.ttl if ttl is None else ttl), value)
             self._data.move_to_end(key)
             while len(self._data) > self.max_entries:
                 self._data.popitem(last=False)
-            self._save_locked()
+            if not self.save_delay:
+                self._save_locked()
+                return
+            self._dirty = True
+            if self._save_timer is None and self.path:
+                self._save_timer = threading.Timer(self.save_delay, self.flush)
+                self._save_timer.daemon = True
+                self._save_timer.start()
+
+    def flush(self) -> None:
+        """Guarda ya en disco lo pendiente (con save_delay); sin cambios pendientes no escribe nada."""
+        with self._lock:
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+                self._save_timer = None
+            if self._dirty:
+                self._save_locked()
+                self._dirty = False
 
     def clear(self) -> None:
         with self._lock:
