@@ -72,11 +72,17 @@ class TTLCache:
 
     def clear(self) -> None:
         with self._lock:
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+                self._save_timer = None
+            self._dirty = False
             self._data.clear()
             self._save_locked()
 
     def __len__(self) -> int:
-        return len(self._data)
+        with self._lock:
+            now = time.time()
+            return sum(1 for expires_at, _ in self._data.values() if expires_at >= now)
 
     # -------------------------------------------------------------- disco
 
@@ -86,10 +92,16 @@ class TTLCache:
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
+            if not isinstance(raw, dict):
+                raise ValueError("formato de caché no es un diccionario")
             now = time.time()
-            for key, (expires_at, value) in raw.items():
-                if expires_at > now:
-                    self._data[key] = (expires_at, value)
+            for key, item in raw.items():
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    expires_at, value = item
+                    if isinstance(expires_at, (int, float)) and expires_at > now:
+                        self._data[key] = (expires_at, value)
+            while len(self._data) > self.max_entries:
+                self._data.popitem(last=False)
         except (OSError, ValueError, TypeError) as e:
             log.warning("Caché %s ilegible, se descarta: %s", self.path, e)
 

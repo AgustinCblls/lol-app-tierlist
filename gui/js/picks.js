@@ -2,8 +2,12 @@
 // tu rival de línea y tu pool) con el desglose de cada puntuación, y el análisis de la IA
 let pickAdviceLoading = false;
 let pickAdvicePoll = null;
+let pickRequestId = 0;
+let pickLastRenderKey = '';
 let pickLastAdvice = null;      // último análisis mostrado (para repintar con «Ver más» o tras un hover)
 let pickHoverMsg = null;        // resultado del último «Mostrar a mi equipo»: {text, ok, at}
+let pickCollapsed = false;
+let pickCollapseOverrideKey = null; // recuerda si el usuario plegó/desplegó manualmente para este draft
 const PICK_SHOWN = 5;           // filas por columna antes de «Ver más»
 const pickExpanded = { meta: false, lane: false, pool: false };
 
@@ -15,7 +19,10 @@ function hidePickAdvice() {
     const card = pickCard();
     if (card) card.style.display = 'none';
     clearTimeout(pickAdvicePoll);
+    pickRequestId++;
+    pickAdviceLoading = false;
     pickLastAdvice = null;
+    pickLastRenderKey = '';
 }
 
 function pickTurnBadge(a) {
@@ -27,7 +34,7 @@ function pickTurnBadge(a) {
 }
 
 function pickSlug(name) {
-    return String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    return championSlug(name);
 }
 
 // El hover solo tiene sentido en una selección en curso y antes de fijar
@@ -39,11 +46,11 @@ function pickCanHover(a) {
 
 const PICK_PART_LABELS = { meta: 'Meta', blind: 'A ciegas', team: 'Equipo', you: 'Tú' };
 const PICK_PART_TIPS = {
-    meta: 'Fuerza en tu rol según Lolalytics (los picks de nicho cuentan menos)',
-    matchup: 'Cuánto mejor o peor le va contra tu rival de línea que de costumbre',
+    meta: 'Fuerza en tu rol frente a la media real de Lolalytics (los picks de nicho cuentan menos)',
+    matchup: 'Ventaja real del matchup (Δ normalizado frente a lo esperado, sin doble conteo del meta)',
     blind: 'Lo que pierde si tu rival lo counterea (eliges a ciegas)',
     team: 'Lo que le falta a tu equipo (daño AP/AD, frontline)',
-    you: 'Tu maestría y tu winrate reciente con él',
+    you: 'Tu maestría y tu winrate reciente con él (amortiguado ante hard counters)',
 };
 
 // El matchup contra tu rival de línea parche por parche: el winrate de los motivos los combina
@@ -121,7 +128,7 @@ function pickBestHtml(a) {
         : '';
     return `
         <div class="pk-best ${aiBest ? 'ai' : ''} ${aiBest && !a.ai ? 'stale' : ''}">
-            <img src="https://cdn5.lolalytics.com/champx46/${escapeHtml(entry.slug || pickSlug(entry.champion))}.webp" onerror="this.style.visibility='hidden'">
+            <img src="${escapeHtml(championAvatarUrl(entry.champion, entry.slug))}" onerror="this.style.visibility='hidden'">
             <div class="pk-best-info">
                 <div class="pk-best-label">${label}</div>
                 <div class="pk-best-name">${escapeHtml(entry.champion)} ${wr}</div>
@@ -136,13 +143,47 @@ function pickBestHtml(a) {
         ${pickHoverStatus()}`;
 }
 
+// Tarjetas de enfoque táctico separadas (1v1 / blind, sinergia 2v2 o equipo, anti-comp rival)
+function pickAnglesHtml(a) {
+    const angles = a.angles || [];
+    if (!angles.length) return '';
+    const canHover = pickCanHover(a);
+    const cards = angles.map(ang => {
+        const kind = String(ang.kind || 'lane').replace(/[^a-z0-9_-]/gi, '');
+        const wr = ang.winrate != null
+            ? `<span class="pk-wr">${escapeHtml(ang.winrate)}%${ang.tier ? ` · ${escapeHtml(ang.tier)}` : ''}</span>`
+            : '';
+        const tags = (ang.tags || []).map(t => `<span>${escapeHtml(t)}</span>`).join('');
+        return `
+            <div class="pk-angle-card pk-angle-${kind}" data-action="open-build" data-champ="${escapeHtml(ang.champion)}" data-role="${escapeHtml(a.my_role || '')}" title="Ver build de ${escapeHtml(ang.champion)}">
+                <div class="pk-angle-top">
+                    <span class="pk-angle-badge">${escapeHtml(ang.badge || '')}</span>
+                    ${canHover ? `<button class="pk-hover-btn" data-action="hover-pick" data-champ="${escapeHtml(ang.champion)}" title="Mostrar a mi equipo (hover, sin fijar)">👀</button>` : ''}
+                </div>
+                <div class="pk-angle-main">
+                    <img src="${escapeHtml(championAvatarUrl(ang.champion, ang.slug))}" onerror="this.style.display='none'">
+                    <div class="pk-angle-info">
+                        <div class="pk-name">${escapeHtml(ang.champion)} ${wr}</div>
+                        <div class="pk-angle-reason">${escapeHtml(ang.reason || '')}</div>
+                        ${tags ? `<div class="pk-reasons">${tags}</div>` : ''}
+                    </div>
+                </div>
+            </div>`;
+    }).join('');
+    return `
+        <div class="pk-angles-section">
+            <div class="gp-build-label">🧭 Elegir según enfoque (sin mezclar probabilidades)</div>
+            <div class="pk-angles">${cards}</div>
+        </div>`;
+}
+
 // ------------------------------------------------------------------------ columnas
 
 function pickRow(c, ai, role, opponent, canHover) {
     const wr = c.winrate != null ? `${c.winrate}%` : '—';
     return `
         <div class="pk-row ${ai ? 'ai-pick' : ''}" data-action="open-build" data-champ="${escapeHtml(c.champion)}" data-role="${escapeHtml(role)}" title="Ver build">
-            <img src="https://cdn5.lolalytics.com/champx46/${escapeHtml(c.slug)}.webp" onerror="this.style.display='none'">
+            <img src="${escapeHtml(championAvatarUrl(c.champion, c.slug))}" onerror="this.style.display='none'">
             <div class="pk-info">
                 <div class="pk-name">${ai ? `<span class="pk-ai-rank">✨${ai.rank}</span>` : ''}${escapeHtml(c.champion)}
                     <span class="pk-wr">${wr}${c.tier ? ` · ${escapeHtml(c.tier)}` : ''}</span></div>
@@ -189,7 +230,7 @@ function pickLaneColumn(a, ai) {
 function pickBanRows(list) {
     return list.map(b => `
         <div class="pk-ban">
-            <img src="https://cdn5.lolalytics.com/champx46/${escapeHtml(b.slug)}.webp" onerror="this.style.display='none'">
+            <img src="${escapeHtml(championAvatarUrl(b.champion, b.slug))}" onerror="this.style.display='none'">
             <div>
                 <div class="pk-name">${escapeHtml(b.champion)}${b.tier ? ` <span class="pk-wr">${escapeHtml(b.tier)}${b.lane_name ? ` · ${escapeHtml(b.lane_name)}` : ''}</span>` : ''}</div>
                 <div class="pk-reasons">${(b.reasons || []).map(r => `<span>${escapeHtml(r)}</span>`).join('') || '<span>fuerte en el meta</span>'}</div>
@@ -234,11 +275,22 @@ function pickDraftLine(a) {
     ].filter(Boolean).join(' · ');
 }
 
-function renderPickAdvice(a) {
+function renderPickAdvice(a, forceRender = false) {
     const card = pickCard();
     if (!card) return;
     if (!a || a.status === 'idle') return hidePickAdvice();
     card.style.display = 'block';
+
+    // Al fijar campeón o entrar en partida (frozen), se auto-colapsa para liberar espacio al Alt-Tab
+    const collapseContext = `${a.draft_key || ''}|${a.frozen ? '1' : '0'}|${a.my_locked ? '1' : '0'}`;
+    if (pickCollapseOverrideKey !== collapseContext) {
+        pickCollapsed = Boolean(a.frozen || a.my_locked);
+    }
+
+    const hoverKey = pickHoverMsg && Date.now() - pickHoverMsg.at <= 8000 ? `${pickHoverMsg.text}|${pickHoverMsg.ok}` : '';
+    const renderKey = JSON.stringify([a, pickCollapsed, pickExpanded, hoverKey]);
+    if (!forceRender && renderKey === pickLastRenderKey) return;
+    pickLastRenderKey = renderKey;
 
     if (a.status !== 'ok') {
         card.innerHTML = `<div class="gp-header"><div class="gp-title">🎯 Qué pickear</div></div>
@@ -247,28 +299,44 @@ function renderPickAdvice(a) {
     }
 
     pickLastAdvice = a;
+    if (a.lane_mode === 'counter') {
+        const counterBanner = document.getElementById('counterSuggestionsBanner');
+        if (counterBanner) counterBanner.style.display = 'none';
+    }
     const ai = a.ai || a.ai_previous || {};
     const hasLane = Array.isArray(a.lane);   // los drafts guardados con versiones anteriores no la tienen
-    card.innerHTML = `
-        <div class="gp-header">
-            <div class="gp-title">🎯 Qué pickear · ${escapeHtml(a.role_name)} ${a.frozen ? '' : pickTurnBadge(a)}</div>
-            ${a.frozen ? '<span class="dv-frozen">📌 Del draft de esta partida</span>'
-                : `<button class="gp-btn" id="pickAiBtn" ${a.ai_pending || !a.ai_configured ? 'disabled' : ''}>${a.ai_pending ? '⏳ Analizando…' : '✨ Analizar con IA'}</button>`}
-        </div>
+    const bodyHtml = pickCollapsed ? '' : `
         <div class="pk-draft">${pickDraftLine(a)}</div>
         ${pickBansHtml(a)}
         ${pickBestHtml(a)}
+        ${pickAnglesHtml(a)}
         <div class="pk-columns ${hasLane ? 'three' : ''}">
             ${pickColumn('meta', '🔥 Mejores picks (meta + matchup)', a.meta, ai.meta, a, 'Sin candidatos disponibles.')}
             ${hasLane ? pickLaneColumn(a, ai) : ''}
             ${pickColumn('pool', '⭐ Tu pool (tu experiencia)', a.pool, ai.pool, a, 'Sin candidatos disponibles.')}
         </div>`;
+    card.innerHTML = `
+        <div class="gp-header">
+            <div class="gp-title">🎯 Qué pickear · ${escapeHtml(a.role_name)} ${a.frozen ? '' : pickTurnBadge(a)}</div>
+            <div class="gp-actions">
+                ${a.frozen ? '<span class="dv-frozen">📌 Del draft de esta partida</span>'
+                    : `<button class="gp-btn" id="pickAiBtn" ${a.ai_pending || !a.ai_configured ? 'disabled' : ''}>${a.ai_pending ? '⏳ Analizando…' : '✨ Analizar con IA'}</button>`}
+                <button class="gp-btn gp-btn-ghost" id="pickCollapseBtn" title="Plegar o desplegar">${pickCollapsed ? '▸ Ver' : '▾ Ocultar'}</button>
+            </div>
+        </div>
+        ${bodyHtml}`;
     const btn = document.getElementById('pickAiBtn');
     if (btn) btn.addEventListener('click', () => loadPickAdvice(true));
+    const colBtn = document.getElementById('pickCollapseBtn');
+    if (colBtn) colBtn.addEventListener('click', () => {
+        pickCollapsed = !pickCollapsed;
+        pickCollapseOverrideKey = collapseContext;
+        renderPickAdvice(pickLastAdvice, true);
+    });
     card.querySelectorAll('[data-pick-more]').forEach(b => b.addEventListener('click', ev => {
         ev.stopPropagation();
         pickExpanded[b.dataset.pickMore] = !pickExpanded[b.dataset.pickMore];
-        renderPickAdvice(pickLastAdvice);
+        renderPickAdvice(pickLastAdvice, true);
     }));
 }
 
@@ -278,7 +346,7 @@ function hoverPick(champion) {
     if (!api || !api.hover_pick) return;
     api.hover_pick(champion).then(res => {
         pickHoverMsg = { text: res.message, ok: res.ok, at: Date.now() };
-        if (pickLastAdvice) renderPickAdvice(pickLastAdvice);
+        if (pickLastAdvice) renderPickAdvice(pickLastAdvice, true);
     }).catch(() => {});
 }
 
@@ -286,13 +354,18 @@ function hoverPick(champion) {
 function loadPickAdvice(forceAi = false) {
     if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_pick_advice) return;
     if (pickAdviceLoading && !forceAi) return;
+    const reqId = ++pickRequestId;
     pickAdviceLoading = true;
     clearTimeout(pickAdvicePoll);
     window.pywebview.api.get_pick_advice(forceAi).then(a => {
+        if (reqId !== pickRequestId) return;
         pickAdviceLoading = false;
         renderPickAdvice(a);
-        if (a && a.status === 'ok' && !a.frozen && (a.ai_pending || a.lane_pending)) {
+        const scoutActive = document.getElementById('scout-tab')?.classList.contains('active');
+        if (scoutActive && a && a.status === 'ok' && !a.frozen && (a.ai_pending || a.lane_pending)) {
             pickAdvicePoll = setTimeout(() => loadPickAdvice(false), 1500);
         }
-    }).catch(() => { pickAdviceLoading = false; });
+    }).catch(() => {
+        if (reqId === pickRequestId) pickAdviceLoading = false;
+    });
 }

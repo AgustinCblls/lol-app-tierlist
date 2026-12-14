@@ -82,9 +82,13 @@ def combine_patches(current: Optional[Dict[str, Any]], history: List[Dict[str, A
         for r in page_rows:
             name = r["name"]
             adjusted = r["winrate"] + shift + (base_now[name] - base[name] if name in now else 0.0)
-            acc = past.setdefault(name, {"w": 0.0, "sum": 0.0, "games": 0, "patches": [], "slug": r.get("slug")})
+            acc = past.setdefault(name, {"w": 0.0, "sum": 0.0, "games": 0, "patches": [], "slug": r.get("slug"),
+                                         "d2_w": 0.0, "d2_sum": 0.0})
             acc["w"] += weight * r["games"]
             acc["sum"] += weight * r["games"] * adjusted
+            if r.get("delta2") is not None:
+                acc["d2_w"] += weight * r["games"]
+                acc["d2_sum"] += weight * r["games"] * float(r["delta2"])
             acc["games"] += r["games"]
             acc["patches"].append({"patch": (page or {}).get("patch"), "winrate": r["winrate"], "games": r["games"]})
 
@@ -106,6 +110,17 @@ def combine_patches(current: Optional[Dict[str, Any]], history: List[Dict[str, A
                        + (acc["patches"] if acc else []),
             "change": None,
         }
+        # Combinar delta2 (ventaja normalizada de Lolalytics, ya libre de inflación de tier y WR base) si existe
+        cur_d2 = row.get("delta2") if (row and row.get("delta2") is not None) else None
+        past_d2 = (acc["d2_sum"] / acc["d2_w"]) if (acc and acc.get("d2_w", 0) > 0) else None
+        if cur_d2 is not None and past_d2 is not None:
+            prior_d2 = min(acc["d2_w"], HISTORY_PRIOR_GAMES)
+            d2 = (row["games"] * float(cur_d2) + prior_d2 * past_d2) / (row["games"] + prior_d2)
+            entry["delta2"] = round(d2, 2)
+        elif cur_d2 is not None:
+            entry["delta2"] = round(float(cur_d2), 2)
+        elif past_d2 is not None:
+            entry["delta2"] = round(past_d2, 2)
         # El parche actual contra lo esperado por los anteriores: ¿cambió el matchup en sí con el parche?
         if row and acc and row["games"] >= CHANGE_MIN_GAMES:
             points = row["winrate"] - expected
@@ -116,12 +131,25 @@ def combine_patches(current: Optional[Dict[str, Any]], history: List[Dict[str, A
     return {"patch": current_patch, "patches": used, "matchups": matchups}
 
 
-def flip(entry: Dict[str, Any]) -> Dict[str, Any]:
-    """El mismo matchup visto desde el rival: los winrates son el complemento (100 − WR)."""
+def flip(entry: Dict[str, Any], avg_winrate: float = 50.0) -> Dict[str, Any]:
+    """
+    El mismo matchup visto desde el rival.
+    En Lolalytics Esmeralda+ el winrate medio del tier suele rondar ~51.5% (no 50%), así que al invertir
+    la página del rival (100 - WR) sin ajustar se introduce un sesgo negativo de ~1.5-2 puntos.
+    Pasando avg_winrate del tier se elimina esa inflación: (100 - WR) + max(0, avg_winrate - 50).
+    delta2 ya está centrado en 0, por lo que simplemente cambia de signo.
+    """
+    inflation = max(0.0, float(avg_winrate or 50.0) - 50.0)
+    def inv(wr: float) -> float:
+        return round(max(0.0, min(100.0, 100.0 - wr + inflation)), 2)
+
     change = entry.get("change")
-    return {
+    out = {
         **entry,
-        "winrate": round(100.0 - entry["winrate"], 2),
-        "patches": [{**p, "winrate": round(100.0 - p["winrate"], 2)} for p in entry.get("patches") or []],
+        "winrate": inv(entry["winrate"]),
+        "patches": [{**p, "winrate": inv(p["winrate"])} for p in entry.get("patches") or []],
         "change": {**change, "points": -change["points"]} if change else None,
     }
+    if entry.get("delta2") is not None:
+        out["delta2"] = round(-float(entry["delta2"]), 2)
+    return out

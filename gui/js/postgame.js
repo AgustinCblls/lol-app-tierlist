@@ -25,11 +25,16 @@ function renderPostGameAutopsy(data) {
 
     if (!cardEl || !headerEl || !verdictEl || !gridEl) return;
 
-    // Ajustar borde y estilos según resultado
-    cardEl.classList.remove('win-border', 'defeat-border');
-    verdictEl.classList.remove('win-verdict', 'defeat-verdict');
+    const isRemake = Boolean(data.is_remake);
 
-    if (data.win) {
+    // Ajustar borde y estilos según resultado
+    cardEl.classList.remove('win-border', 'defeat-border', 'remake-border');
+    verdictEl.classList.remove('win-verdict', 'defeat-verdict', 'remake-verdict');
+
+    if (isRemake) {
+        cardEl.classList.add('remake-border');
+        verdictEl.classList.add('remake-verdict');
+    } else if (data.win) {
         cardEl.classList.add('win-border');
         verdictEl.classList.add('win-verdict');
     } else {
@@ -37,53 +42,66 @@ function renderPostGameAutopsy(data) {
         verdictEl.classList.add('defeat-verdict');
     }
 
-    const titleColor = data.win ? '#22c55e' : '#f43f5e';
+    const titleColor = isRemake ? '#94a3b8' : (data.win ? '#22c55e' : '#f43f5e');
     const kdaColor = data.kda_ratio >= 3.0 ? '#22c55e' : (data.kda_ratio >= 2.0 ? '#38bdf8' : '#94a3b8');
+    const kpText = data.kill_participation != null ? `${data.kill_participation}%` : '--';
+    const resourceMetric = data.lane === 'support'
+        ? `<div>Visión: <span class="autopsy-stat-val">${data.vision_score ?? 0}</span></div>`
+        : `<div>CS: <span class="autopsy-stat-val">${data.cs} (${data.cs_per_min}/min)</span></div>`;
 
     // 1. Header
     headerEl.innerHTML = `
         <div class="autopsy-header-left">
-            <img class="autopsy-champ-img" src="https://cdn5.lolalytics.com/champx46/${data.champion_slug}.webp" onerror="this.style.display='none'">
+            <img class="autopsy-champ-img" src="https://cdn5.lolalytics.com/champx46/${escapeHtml(data.champion_slug)}.webp" onerror="this.style.display='none'">
             <div>
-                <div class="autopsy-title-tag" style="color: ${titleColor};">🔬 ${data.verdict_title}</div>
-                <div class="autopsy-champ-meta">${escapeHtml(data.champion_name)} • ${data.duration_str}</div>
+                <div class="autopsy-title-tag" style="color: ${titleColor};">🔬 ${escapeHtml(data.verdict_title)}</div>
+                <div class="autopsy-champ-meta">${escapeHtml(data.champion_name)} • ${escapeHtml(data.duration_str)}</div>
             </div>
         </div>
         <div class="autopsy-stats-strip">
             <div>KDA: <span class="autopsy-stat-val" style="color: ${kdaColor};">${data.kills}/${data.deaths}/${data.assists} (${data.kda_ratio}:1)</span></div>
-            <div>CS: <span class="autopsy-stat-val">${data.cs} (${data.cs_per_min}/min)</span></div>
-            <div>P/Kill: <span class="autopsy-stat-val" style="color: #f43f5e;">${data.kill_participation}%</span></div>
-            <button class="btn-secondary" style="font-size: 11px; padding: 4px 10px;" onclick="loadPostGameAutopsy(true)" title="Forzar análisis de la partida más reciente">↻ Recalcular</button>
+            ${resourceMetric}
+            <div>P/Kill: <span class="autopsy-stat-val" style="color: #f43f5e;">${kpText}</span></div>
+            <button class="btn-secondary" id="reloadAutopsyBtn" style="font-size: 11px; padding: 4px 10px;" title="Forzar análisis de la partida más reciente">↻ Recalcular</button>
         </div>
     `;
+    const reloadBtn = headerEl.querySelector('#reloadAutopsyBtn');
+    if (reloadBtn) reloadBtn.addEventListener('click', () => loadPostGameAutopsy(true));
 
     // 2. Veredicto
     verdictEl.innerHTML = `
-        <strong>Diagnóstico Táctico:</strong> ${data.verdict_summary}
+        <strong>Diagnóstico Táctico:</strong> ${escapeHtml(data.verdict_summary)}
     `;
 
-    // 3. Medallas / Fortalezas
+    // 3. Medallas / Fortalezas y Puntos Críticos (ocultar rejilla en remakes)
+    if (isRemake) {
+        gridEl.innerHTML = '';
+        gridEl.style.display = 'none';
+        cardEl.style.display = 'block';
+        return;
+    }
+    gridEl.style.display = '';
+
     const strengthsHtml = (data.strengths && data.strengths.length > 0)
         ? data.strengths.map(s => `
             <div class="autopsy-badge-card positive">
                 <div class="autopsy-badge-name" style="color: #22c55e;">
-                    <span>${s.badge}</span>
+                    <span>${escapeHtml(s.badge)}</span>
                 </div>
-                <div class="autopsy-badge-metric">${s.title}</div>
-                <div class="autopsy-badge-desc">${s.desc}</div>
+                <div class="autopsy-badge-metric">${escapeHtml(s.title)}</div>
+                <div class="autopsy-badge-desc">${escapeHtml(s.desc)}</div>
             </div>
         `).join('')
         : `<div style="font-size: 11px; color: #64748b; font-style: italic; padding: 8px 0;">No se registraron medallas destacadas en esta partida.</div>`;
 
-    // 4. Puntos Críticos / Debilidades
     const weaknessesHtml = (data.weaknesses && data.weaknesses.length > 0)
         ? data.weaknesses.map(w => `
             <div class="autopsy-badge-card negative">
                 <div class="autopsy-badge-name" style="color: #f43f5e;">
-                    <span>${w.badge}</span>
+                    <span>${escapeHtml(w.badge)}</span>
                 </div>
-                <div class="autopsy-badge-metric">${w.title}</div>
-                <div class="autopsy-badge-desc">${w.desc}</div>
+                <div class="autopsy-badge-metric">${escapeHtml(w.title)}</div>
+                <div class="autopsy-badge-desc">${escapeHtml(w.desc)}</div>
             </div>
         `).join('')
         : `<div style="font-size: 11px; color: #22c55e; font-style: italic; padding: 8px 0;">✨ ¡Partida limpia! No se detectaron fallos críticos individuales.</div>`;

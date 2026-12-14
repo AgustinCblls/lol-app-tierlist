@@ -3,6 +3,7 @@ import re
 import json
 import time
 import atexit
+import weakref
 import logging
 import threading
 import requests
@@ -111,6 +112,14 @@ CHAMPION_SLUG_OVERRIDES = {
     "renata glasc": "renata",
 }
 
+
+def slugify_champion(name: str) -> str:
+    """Convierte un nombre de campeón ('Nunu & Willump', 'Renata Glasc', 'Kai\'Sa') al slug de Lolalytics."""
+    clean = str(name or "").strip().lower()
+    if clean in CHAMPION_SLUG_OVERRIDES:
+        return CHAMPION_SLUG_OVERRIDES[clean]
+    return re.sub(r"[^a-z0-9]", "", clean)
+
 # Respaldo sin conexión: los roles viables se calculan con las tier lists por línea (get_champion_viable_roles)
 FALLBACK_CHAMPION_ROLES = {
     "lux": ["middle", "support"],
@@ -180,31 +189,72 @@ class LolalyticsClient:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
         })
         self._cache = TTLCache(ttl_seconds=CACHE_TTL_SECONDS, max_entries=400,
-                               path=os.path.join(user_data_dir("cache"), "lolalytics.json"))
+                               path=os.path.join(user_data_dir("cache"), "lolalytics.json"),
+                               save_delay=5.0)
         # Páginas de counters de parches anteriores (compactas y de larga duración, en su propio archivo)
         self._history = TTLCache(ttl_seconds=HISTORY_TTL_SECONDS, max_entries=800,
                                  path=os.path.join(user_data_dir("cache"), "lolalytics_patches.json"),
                                  save_delay=5.0)
-        atexit.register(self._history.flush)
+        self_ref = weakref.ref(self)
+        atexit.register(lambda: (obj := self_ref()) and obj.flush())
         # Matchups combinados entre parches: se recalculan al momento a partir de las páginas guardadas
         self._combined = TTLCache(ttl_seconds=CACHE_TTL_SECONDS, max_entries=300)
         self._history_failed: Dict[str, float] = {}
         self._patch_order_cache: Optional[List[str]] = None
         self._patch_lock = threading.Lock()
+        # Deduplicación de peticiones simultáneas por clave (singleflight)
+        self._inflight_lock = threading.Lock()
+        self._inflight: Dict[str, threading.Event] = {}
+
+    def flush(self) -> None:
+        """Persiste en disco las cachés diferidas pendientes."""
+        self._cache.flush()
+        self._history.flush()
 
     def _cached(self, key: str, loader):
-        """Devuelve el valor cacheado o lo calcula con loader() y lo guarda (solo si no falla)."""
+        """
+        Devuelve el valor cacheado o lo calcula con loader() y lo guarda (solo si no falla).
+        Si varios hilos piden a la vez la misma clave ausente, solo uno hace la petición HTTP
+        y el resto espera a que termine y lee el resultado de la caché (singleflight).
+        """
         value = self._cache.get(key)
-        if value is None:
-            value = loader()
-            self._cache.set(key, value)
+        if value is not None:
+            return value
+
+        with self._inflight_lock:
+            value = self._cache.get(key)
+            if value is not None:
+                return value
+            ev = self._inflight.get(key)
+            if ev is None:
+                ev = threading.Event()
+                self._inflight[key] = ev
+                owner = True
+            else:
+                owner = False
+
+        if owner:
+            try:
+                value = loader()
+                self._cache.set(key, value)
+                return value
+            finally:
+                with self._inflight_lock:
+                    self._inflight.pop(key, None)
+                    ev.set()
+
+        if ev.wait(timeout=30.0):
+            value = self._cache.get(key)
+            if value is not None:
+                return value
+
+        # Si el propietario falló o excedió el tiempo de espera, este hilo hace su propio intento
+        value = loader()
+        self._cache.set(key, value)
         return value
 
     def _slugify_champion(self, name: str) -> str:
-        clean = name.strip().lower()
-        if clean in CHAMPION_SLUG_OVERRIDES:
-            return CHAMPION_SLUG_OVERRIDES[clean]
-        return re.sub(r"[^a-z0-9]", "", clean)
+        return slugify_champion(name)
 
     def _get_champion_name_by_id(self, champion_id: int) -> str:
         return get_ddragon().champion_name(champion_id) or f"Champ {champion_id}"
@@ -440,22 +490,28 @@ class LolalyticsClient:
         qwik_data = json.loads(qwik_tag.string)
         objs = qwik_data.get("objs", [])
 
-        # Funcion auxiliar para resolver indices base36 recursivamente
+        # Resuelve referencias base36 del pool Qwik sin reinterpretar strings literales ya resueltos (ej. "Vi", "Q", "-1")
+        def resolve_val(val, depth=0):
+            if depth > 10:
+                return val
+            if isinstance(val, dict):
+                return {k: resolve(v, depth + 1) for k, v in val.items()}
+            if isinstance(val, list):
+                return [resolve(v, depth + 1) for v in val]
+            return val
+
         def resolve(val, depth=0):
             if depth > 10:
                 return val
             if isinstance(val, str) and val:
                 try:
                     idx = int(val, 36)
-                    if idx < len(objs):
-                        return resolve(objs[idx], depth + 1)
-                except Exception:
+                    if 0 <= idx < len(objs):
+                        return resolve_val(objs[idx], depth + 1)
+                except ValueError:
                     pass
-            elif isinstance(val, dict):
-                return {k: resolve(v, depth + 1) for k, v in val.items()}
-            elif isinstance(val, list):
-                return [resolve(v, depth + 1) for v in val]
-            return val
+                return val
+            return resolve_val(val, depth)
 
         # 1. Obtener mapas de nombres (Items, Runas, Hechizos)
         meta_obj = next((o for o in objs if isinstance(o, dict) and 'items' in o and 'runes' in o and 'spells' in o and 'champions' in o), None)
@@ -814,7 +870,7 @@ class LolalyticsClient:
             log.warning("Sin counters de %s (%s) del parche %s: %s", champion_name, lane or "general", patch, e)
             return None
         rows = [{"name": r["name"], "slug": r["slug"], "winrate": r["winrate"], "all_winrate": r["all_winrate"],
-                 "games": r["games"]} for r in page["rows"]]
+                 "delta2": r.get("delta2"), "games": r["games"]} for r in page["rows"]]
         if page.get("patch") and page["patch"] != patch:
             # Lolalytics devolvió otro parche (no tiene ese): mejor nada que contar dos veces el actual
             log.warning("Lolalytics devolvió el parche %s al pedir el %s de %s", page["patch"], patch, champion_name)

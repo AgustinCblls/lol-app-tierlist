@@ -8,49 +8,70 @@ function renderRiotKeyStatus(status) {
     if (!status || !status.configured) {
         btn.innerText = '🔑 Riot API';
         text.innerText = 'Sin key: los jugadores se leen solo del cliente local (más lento y a veces incompleto).';
-    } else if (status.valid) {
+    } else if (status.valid === true) {
         btn.classList.add('rk-ok');
         btn.innerText = '🔑 Riot API ✓';
         text.innerText = `Key válida${status.platform ? ` (${status.platform.toUpperCase()})` : ''}. En la pantalla de carga los 10 jugadores salen de la Riot API.`;
-    } else {
+    } else if (status.valid === false) {
         btn.classList.add('rk-bad');
         btn.innerText = '🔑 Riot API ✗';
         text.innerText = 'La key fue rechazada: es inválida o caducó (las de desarrollo duran 24 h). Pega una nueva.';
+    } else {
+        btn.innerText = '🔑 Riot API';
+        text.innerText = `Key guardada${status.platform ? ` (${status.platform.toUpperCase()})` : ''}, pero no se pudo comprobar ahora mismo (¿sin conexión?).`;
     }
     if (status && status.message) text.innerText = status.message;
+}
+
+let keyPanelEscBound = false;
+
+function bindKeyPanelEscape() {
+    if (keyPanelEscBound) return;
+    keyPanelEscBound = true;
+    document.addEventListener('keydown', e => {
+        if (e.key === 'Escape') closeKeyPanels();
+    });
 }
 
 function initRiotKey() {
     const btn = document.getElementById('riotKeyBtn');
     const panel = document.getElementById('riotKeyPanel');
     if (!btn || !panel) return;
+    bindKeyPanelEscape();
 
     btn.addEventListener('click', () => {
         const opening = panel.style.display === 'none';
         closeKeyPanels();
         panel.style.display = opening ? 'block' : 'none';
         if (opening && window.pywebview && window.pywebview.api) {
-            window.pywebview.api.get_riot_api_status(true).then(renderRiotKeyStatus);
+            window.pywebview.api.get_riot_api_status(true).then(renderRiotKeyStatus).catch(() => {});
         }
     });
 
-    document.getElementById('riotKeySaveBtn').addEventListener('click', () => {
-        const input = document.getElementById('riotKeyInput');
-        const saveBtn = document.getElementById('riotKeySaveBtn');
+    const input = document.getElementById('riotKeyInput');
+    const saveBtn = document.getElementById('riotKeySaveBtn');
+    const handleSaveRiotKey = () => {
+        if (!window.pywebview || !window.pywebview.api) return;
         saveBtn.disabled = true;
         window.pywebview.api.set_riot_api_key(input.value).then(status => {
             saveBtn.disabled = false;
+            if (!status) return;
             if (status.configured || !input.value) input.value = '';
             renderRiotKeyStatus(status);
             if (status.valid) refreshLobby(true);
         }).catch(() => { saveBtn.disabled = false; });
+    };
+
+    if (saveBtn) saveBtn.addEventListener('click', handleSaveRiotKey);
+    if (input) input.addEventListener('keydown', e => {
+        if (e.key === 'Enter') handleSaveRiotKey();
     });
 }
 
 function loadRiotKeyStatus() {
     if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_riot_api_status) return;
     // Al abrir la app se comprueba la key de verdad (una petición barata), no solo que esté guardada
-    window.pywebview.api.get_riot_api_status(true).then(renderRiotKeyStatus);
+    window.pywebview.api.get_riot_api_status(true).then(renderRiotKeyStatus).catch(() => {});
 }
 
 function closeKeyPanels() {
@@ -66,18 +87,19 @@ function renderAiKeyStatus(status) {
     const text = document.getElementById('aiKeyStatusText');
     if (!btn || !text) return;
 
+    const provider = (status && status.provider) || 'IA';
     btn.classList.remove('rk-ok', 'rk-bad');
     if (!status || !status.configured) {
         btn.innerText = '🧠 IA';
         text.innerText = 'Sin key: la IA no recomienda picks ni escribe la estrategia. Pega una key de Claude o de Gemini.';
     } else if (status.valid === false) {
         btn.classList.add('rk-bad');
-        btn.innerText = `🧠 ${status.provider} ✗`;
-        text.innerText = status.message || `La key de ${status.provider} fue rechazada. Pega una nueva.`;
+        btn.innerText = `🧠 ${provider} ✗`;
+        text.innerText = status.message || `La key de ${provider} fue rechazada. Pega una nueva.`;
     } else {
         if (status.valid) btn.classList.add('rk-ok');
-        btn.innerText = `🧠 ${status.provider}${status.valid ? ' ✓' : ''}`;
-        text.innerText = status.message || `Usando ${status.model_name || status.model}${status.valid ? ': la key funciona' : ''}.`;
+        btn.innerText = `🧠 ${provider}${status.valid ? ' ✓' : ''}`;
+        text.innerText = status.message || `Usando ${status.model_name || status.model || provider}${status.valid ? ': la key funciona' : ''}.`;
     }
     renderAiKeys(status);
     renderAiModels(status);
@@ -133,7 +155,9 @@ function renderAiHistory(history) {
     } else {
         lines.push(`${history.games} partidas con consejos de la IA: ${history.wins} ganadas (${pct(history.wins, history.games)}).`);
         (history.by_model || []).forEach(m => lines.push(`• ${m.name || m.model}: ${m.wins} de ${m.games} (${pct(m.wins, m.games)})`));
-        const followed = history.picks.followed, other = history.picks.other;
+        const picks = history.picks || {};
+        const followed = picks.followed || { games: 0, wins: 0 };
+        const other = picks.other || { games: 0, wins: 0 };
         if (followed.games || other.games) {
             lines.push(`Picks: jugaste el recomendado en ${followed.games} (${pct(followed.wins, followed.games)} ganadas) `
                 + `y otro campeón en ${other.games} (${pct(other.wins, other.games)} ganadas).`);
@@ -162,21 +186,26 @@ function initAiKey() {
     const btn = document.getElementById('aiKeyBtn');
     const panel = document.getElementById('aiKeyPanel');
     if (!btn || !panel) return;
+    bindKeyPanelEscape();
 
     btn.addEventListener('click', () => openAiKeyPanel(panel.style.display === 'none'));
 
     const select = document.getElementById('aiModelSelect');
-    select.addEventListener('change', () => {
-        select.disabled = true;
-        document.getElementById('aiKeyStatusText').innerText = 'Cambiando de modelo...';
-        window.pywebview.api.set_ai_model(select.value)
-            .then(renderAiKeyStatus)
-            .catch(() => { select.disabled = false; });
-    });
+    if (select) {
+        select.addEventListener('change', () => {
+            if (!window.pywebview || !window.pywebview.api) return;
+            select.disabled = true;
+            document.getElementById('aiKeyStatusText').innerText = 'Cambiando de modelo...';
+            window.pywebview.api.set_ai_model(select.value)
+                .then(renderAiKeyStatus)
+                .catch(() => { select.disabled = false; });
+        });
+    }
 
-    document.getElementById('aiKeySaveBtn').addEventListener('click', () => {
-        const input = document.getElementById('aiKeyInput');
-        const saveBtn = document.getElementById('aiKeySaveBtn');
+    const input = document.getElementById('aiKeyInput');
+    const saveBtn = document.getElementById('aiKeySaveBtn');
+    const handleSaveAiKey = () => {
+        if (!window.pywebview || !window.pywebview.api) return;
         saveBtn.disabled = true;
         document.getElementById('aiKeyStatusText').innerText = 'Comprobando la key...';
         window.pywebview.api.set_ai_api_key(input.value).then(result => {
@@ -187,13 +216,19 @@ function initAiKey() {
                 return;
             }
             input.value = '';
-            window.pywebview.api.get_ai_status(true).then(status => {
+            return window.pywebview.api.get_ai_status(true).then(status => {
                 saveBtn.disabled = false;
                 renderAiKeyStatus(status);
                 // Si ya hay partida, generar la estrategia con la key nueva
-                if (document.getElementById('scoutActiveContent').style.display === 'block') loadGamePlan(false);
+                const active = document.getElementById('scoutActiveContent');
+                if (active && active.style.display && active.style.display !== 'none') loadGamePlan(false);
             });
         }).catch(() => { saveBtn.disabled = false; });
+    };
+
+    if (saveBtn) saveBtn.addEventListener('click', handleSaveAiKey);
+    if (input) input.addEventListener('keydown', e => {
+        if (e.key === 'Enter') handleSaveAiKey();
     });
 }
 
@@ -203,12 +238,12 @@ function openAiKeyPanel(open = true) {
     closeKeyPanels();
     panel.style.display = open ? 'block' : 'none';
     if (open && window.pywebview && window.pywebview.api) {
-        window.pywebview.api.get_ai_status(true).then(renderAiKeyStatus);
+        window.pywebview.api.get_ai_status(true).then(renderAiKeyStatus).catch(() => {});
         loadAiHistory();
     }
 }
 
 function loadAiKeyStatus() {
     if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_ai_status) return;
-    window.pywebview.api.get_ai_status(true).then(renderAiKeyStatus);
+    window.pywebview.api.get_ai_status(true).then(renderAiKeyStatus).catch(() => {});
 }

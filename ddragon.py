@@ -214,17 +214,27 @@ class DataDragon:
             return {}
 
     def _save(self, data: Dict[str, Any]):
-        """Guarda el parche descargado y borra los anteriores."""
+        """Guarda el parche descargado de forma atómica y borra los anteriores."""
+        tmp = None
         try:
             os.makedirs(self.cache_dir, exist_ok=True)
             current = f"{data['version']}.json"
-            with open(os.path.join(self.cache_dir, current), "w", encoding="utf-8") as f:
+            target = os.path.join(self.cache_dir, current)
+            tmp = target + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f)
+            os.replace(tmp, target)
+            tmp = None
             for name in os.listdir(self.cache_dir):
                 if name != current and name.endswith(".json") and _version_key(name[:-5]):
                     os.remove(os.path.join(self.cache_dir, name))
         except OSError as e:
             log.warning(f"No se pudo guardar la caché de Data Dragon: {e}")
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------- consultas
 
@@ -252,6 +262,9 @@ class DataDragon:
         champ = self._champion(champion)
         return (champ.get("id") or None) if champ else None
 
+    # Enchanters de utilidad: su daño no equivale al de un carry AP para decidir si el equipo es mono-daño
+    ENCHANTERS = {"Soraka", "Lulu", "Janna", "Milio", "Yuumi", "Sona", "Nami", "Renata", "Ivern", "Taric"}
+
     def damage_type(self, champion: Any) -> Optional[str]:
         """'tank', 'ap' o 'ad' según las etiquetas y puntuaciones de Data Dragon (None si no se conoce)."""
         champ = self._champion(champion)
@@ -265,6 +278,22 @@ class DataDragon:
         if tags[0] == "Mage" or (tags[0] == "Support" and "Mage" in tags):
             return "ap"
         return "ap" if info.get("magic", 0) > info.get("attack", 0) else "ad"
+
+    def is_enchanter(self, champion: Any) -> bool:
+        """True si es un support enchanter de utilidad (no cuenta como amenaza AP principal)."""
+        champ = self._champion(champion)
+        if not champ:
+            return False
+        return champ.get("id") in self.ENCHANTERS or champ.get("name") in self.ENCHANTERS
+
+    def is_frontline(self, champion: Any) -> bool:
+        """True si aporta frontline (tanques puros y bruisers/juggernauts con etiqueta Tank)."""
+        champ = self._champion(champion)
+        if not champ:
+            return False
+        if self.damage_type(champion) == "tank":
+            return True
+        return "Tank" in (champ.get("tags") or [])
 
     def rune_style(self, rune_id: Any) -> Optional[int]:
         rune = self._data["runes"].get(_to_int(rune_id))

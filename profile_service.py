@@ -1,10 +1,16 @@
-import os
-import sys
 import time
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, List, Optional
-from lcu_connector import LCUConnector
+
 from ddragon import get_ddragon
+from lcu_connector import LCUConnector
+from lolalytics import slugify_champion
+from player_profile import find_local_participant
+from roles import resolve_match_lane
+
+REMAKE_SECONDS = 300
+NON_SR_QUEUES = {450, 1700, 720}
+NON_SR_MODES = {"ARAM", "CHERRY"}
 
 QUEUE_NAMES = {
     420: "Ranked Solo/Duo",
@@ -12,11 +18,19 @@ QUEUE_NAMES = {
     400: "Normal Draft",
     430: "Normal Oculta",
     450: "ARAM",
+    480: "Swiftplay",
+    490: "Partida Rápida",
+    700: "Clash",
+    720: "ARAM Clash",
+    900: "ARURF",
     1700: "Arena (2v2v2v2)",
     1900: "URF",
     830: "Co-op vs IA",
     840: "Co-op vs IA",
-    850: "Co-op vs IA"
+    850: "Co-op vs IA",
+    870: "Co-op vs IA",
+    880: "Co-op vs IA",
+    890: "Co-op vs IA",
 }
 
 SPELL_NAMES = {
@@ -32,15 +46,31 @@ SPELL_NAMES = {
     32: "SummonerSnowball"  # Bola de nieve
 }
 
-ROLE_NAMES = {
-    "top": "TOP",
-    "jungle": "JUNGLE",
-    "middle": "MID",
-    "mid": "MID",
-    "bottom": "ADC",
-    "utility": "SUPPORT",
-    "support": "SUPPORT"
+LANE_TO_ROLE_KEY = {
+    "top": "top",
+    "jungle": "jungle",
+    "middle": "mid",
+    "bottom": "adc",
+    "support": "support",
 }
+
+
+def _hydrate_game(lcu: Any, summary: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    El listado /lol-match-history/.../matches del LCU solo trae a participants[0].
+    Si falta el resto del equipo, pide /lol-match-history/v1/games/{gameId} (cacheado en LCUConnector).
+    """
+    if len(summary.get("participants") or []) >= 2:
+        return summary
+    game_id = summary.get("gameId")
+    if not game_id:
+        return summary
+    detail = (lcu.get_match_details(game_id) if hasattr(lcu, "get_match_details")
+              else lcu.request("GET", f"/lol-match-history/v1/games/{game_id}"))
+    if isinstance(detail, dict) and detail.get("participants"):
+        return {**summary, **detail}
+    return summary
+
 
 class ProfileService:
     """
@@ -136,42 +166,52 @@ class ProfileService:
         # 2. Historial de Partidas Detallado (Match History)
         matches_endpoint = f"/lol-match-history/v1/products/lol/{puuid}/matches?begIndex=0&endIndex=20"
         mh_data = self.lcu.request("GET", matches_endpoint)
-        games_list = mh_data.get("games", {}).get("games", []) if mh_data else []
+        games_list = (mh_data.get("games") or {}).get("games") or [] if isinstance(mh_data, dict) else []
 
+        # Recordamos el participantId del resumen (siempre corresponde al jugador consultado)
+        # antes de hidratar cada partida con los 10 jugadores en paralelo.
+        summary_pids = [
+            ((g.get("participants") or [{}])[0]).get("participantId")
+            for g in games_list
+        ]
+        if games_list:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                hydrated_games = list(pool.map(lambda g: _hydrate_game(self.lcu, g), games_list))
+        else:
+            hydrated_games = []
+
+        dd = get_ddragon()
         matches = []
         champ_stats: Dict[int, Dict[str, Any]] = {}
         role_counts = {"top": 0, "jungle": 0, "mid": 0, "adc": 0, "support": 0}
 
         now_ms = int(time.time() * 1000)
 
-        for g in games_list:
-            participants = g.get("participants", [])
+        for g, fallback_pid in zip(hydrated_games, summary_pids):
+            participants = g.get("participants") or []
             if not participants:
                 continue
 
-            # Buscar al participante local
-            p_local = participants[0]
-            for p in participants:
-                # Comprobar si coincide con el puuid o participantId
-                if p.get("puuid") == puuid:
-                    p_local = p
-                    break
+            p_local = find_local_participant(g, puuid, fallback_pid=fallback_pid)
+            if not p_local:
+                continue
 
-            stats = p_local.get("stats", {})
+            stats = p_local.get("stats") or {}
             champ_id = p_local.get("championId", 0)
             champ_name = self.lcu.get_champion_name(champ_id) or f"Campeón {champ_id}"
-            champ_slug = champ_name.lower().replace("'", "").replace(" ", "").replace(".", "")
+            champ_slug = slugify_champion(champ_name)
 
-            win = stats.get("win", False)
+            win = bool(stats.get("win", False))
             kills = stats.get("kills", 0)
             deaths = stats.get("deaths", 0)
             assists = stats.get("assists", 0)
             kda_ratio = round((kills + assists) / max(1, deaths), 2)
             champ_level = stats.get("champLevel", 1)
 
-            # CS y CS por minuto
-            duration_sec = g.get("gameDuration", 0)
-            duration_min = max(1, duration_sec / 60)
+            # Duración, remake y CS por minuto
+            duration_sec = int(g.get("gameDuration") or 0)
+            is_remake = duration_sec < REMAKE_SECONDS
+            duration_min = max(1.0, duration_sec / 60.0)
             minions = stats.get("totalMinionsKilled", 0) + stats.get("neutralMinionsKilled", 0)
             cs_per_min = round(minions / duration_min, 1)
 
@@ -191,44 +231,63 @@ class ProfileService:
 
             # Cola / Modo de juego
             queue_id = g.get("queueId", 0)
+            game_mode = str(g.get("gameMode") or "").upper()
             queue_name = QUEUE_NAMES.get(queue_id, g.get("gameMode", "Clásica"))
 
-            # Participación en Asesinatos (P/Kill %)
+            # Participación en Asesinatos (P/Kill %): solo es válida si tenemos a todo el equipo
             team_id = p_local.get("teamId", 100)
-            team_kills = sum(p.get("stats", {}).get("kills", 0) for p in participants if p.get("teamId") == team_id)
-            kill_participation = round(((kills + assists) / max(1, team_kills)) * 100) if team_kills > 0 else 0
+            team_members = [p for p in participants if p.get("teamId") == team_id]
+            if len(team_members) >= 2:
+                team_kills = sum((p.get("stats") or {}).get("kills", 0) for p in team_members)
+                kill_participation: Optional[int] = (
+                    min(100, round(((kills + assists) / team_kills) * 100)) if team_kills > 0 else 0
+                )
+            else:
+                kill_participation = None
 
-            # Objetos (0 a 6)
+            # Objetos (0 a 6) + nombres reales desde Data Dragon
             items = [stats.get(f"item{i}", 0) for i in range(7)]
+            item_names = [dd.item_name(it_id) or "" if it_id else "" for it_id in items]
 
             # Hechizos de Invocador
             spell1_id = p_local.get("spell1Id", 4)
             spell2_id = p_local.get("spell2Id", 14)
-            spell1_name = get_ddragon().spell_key_name(spell1_id) or SPELL_NAMES.get(spell1_id, "SummonerFlash")
-            spell2_name = get_ddragon().spell_key_name(spell2_id) or SPELL_NAMES.get(spell2_id, "SummonerDot")
+            spell1_name = dd.spell_key_name(spell1_id) or SPELL_NAMES.get(spell1_id, "SummonerFlash")
+            spell2_name = dd.spell_key_name(spell2_id) or SPELL_NAMES.get(spell2_id, "SummonerDot")
 
-            # Rol jugado
-            lane = str(p_local.get("timeline", {}).get("lane", "")).lower()
-            role_mapped = ROLE_NAMES.get(lane, "")
-            if role_mapped:
-                key = role_mapped.lower()
-                if key in role_counts:
-                    role_counts[key] += 1
+            # Rol jugado (detecta Support con timeline.role='DUO_SUPPORT'; excluye ARAM/Arena/remakes)
+            lane = resolve_match_lane(p_local)
+            is_sr = queue_id not in NON_SR_QUEUES and game_mode not in NON_SR_MODES
+            if is_sr and not is_remake and lane in LANE_TO_ROLE_KEY:
+                role_counts[LANE_TO_ROLE_KEY[lane]] += 1
 
             # Participantes (10 Invocadores de la partida para el mini-grid)
             allies_list = []
             enemies_list = []
-            identities = {id_obj.get("participantId"): id_obj.get("player", {}) for id_obj in g.get("participantIdentities", [])}
+            identities = {
+                id_obj.get("participantId"): id_obj.get("player") or {}
+                for id_obj in g.get("participantIdentities") or []
+            }
+            local_pid = p_local.get("participantId")
 
             for p in participants:
                 p_c_id = p.get("championId", 0)
                 p_c_name = self.lcu.get_champion_name(p_c_id) or f"Champ {p_c_id}"
-                p_c_slug = p_c_name.lower().replace("'", "").replace(" ", "").replace(".", "")
+                p_c_slug = slugify_champion(p_c_name)
                 p_id = p.get("participantId")
                 p_ident = identities.get(p_id, {})
-                p_sum_name = p_ident.get("summonerName") or p_ident.get("gameName") or f"Invocador {p_id}"
-                
-                is_me_p = (p.get("puuid") == puuid or p_id == p_local.get("participantId"))
+                p_game_name = p_ident.get("gameName") or ""
+                p_tag = p_ident.get("tagLine") or ""
+                if p_game_name:
+                    p_sum_name = f"{p_game_name}#{p_tag}" if p_tag else p_game_name
+                else:
+                    p_sum_name = p_ident.get("summonerName") or f"Invocador {p_id}"
+
+                is_me_p = (
+                    (p_ident.get("puuid") == puuid and bool(puuid))
+                    or p.get("puuid") == puuid
+                    or (local_pid is not None and p_id == local_pid)
+                )
                 player_entry = {
                     "champion_name": p_c_name,
                     "champion_slug": p_c_slug,
@@ -244,6 +303,8 @@ class ProfileService:
             matches.append({
                 "game_id": g.get("gameId"),
                 "win": win,
+                "is_remake": is_remake,
+                "lane": lane or "",
                 "queue_name": queue_name,
                 "time_ago": time_ago,
                 "duration_str": duration_str,
@@ -258,13 +319,17 @@ class ProfileService:
                 "cs_per_min": cs_per_min,
                 "kill_participation": kill_participation,
                 "items": items,
+                "item_names": item_names,
                 "spell1_name": spell1_name,
                 "spell2_name": spell2_name,
                 "allies": allies_list,
                 "enemies": enemies_list
             })
 
-            # Acumular estadísticas por campeón
+            # Los remakes (<5m) no distorsionan el WR ni KDA por campeón
+            if is_remake:
+                continue
+
             if champ_id not in champ_stats:
                 champ_stats[champ_id] = {
                     "champion_id": champ_id,
@@ -279,26 +344,29 @@ class ProfileService:
                 }
             cs_entry = champ_stats[champ_id]
             cs_entry["games"] += 1
-            if win: cs_entry["wins"] += 1
+            if win:
+                cs_entry["wins"] += 1
             cs_entry["kills"] += kills
             cs_entry["deaths"] += deaths
             cs_entry["assists"] += assists
             cs_entry["cs"] += minions
 
-        # 3. Resumen Global Reciente (Gráfico Donut y KDA total)
-        total_games = len(matches)
-        wins_count = sum(1 for m in matches if m["win"])
+        # 3. Resumen Global Reciente (Gráfico Donut y KDA total, excluyendo remakes)
+        counted = [m for m in matches if not m["is_remake"]]
+        total_games = len(counted)
+        wins_count = sum(1 for m in counted if m["win"])
         losses_count = total_games - wins_count
         overall_wr = round((wins_count / total_games) * 100) if total_games > 0 else 0
 
-        tot_k = sum(m["kills"] for m in matches)
-        tot_d = sum(m["deaths"] for m in matches)
-        tot_a = sum(m["assists"] for m in matches)
-        avg_k = round(tot_k / max(1, total_games), 1)
-        avg_d = round(tot_d / max(1, total_games), 1)
-        avg_a = round(tot_a / max(1, total_games), 1)
-        total_kda_ratio = round((tot_k + tot_a) / max(1, tot_d), 2)
-        avg_kill_part = round(sum(m["kill_participation"] for m in matches) / max(1, total_games))
+        tot_k = sum(m["kills"] for m in counted)
+        tot_d = sum(m["deaths"] for m in counted)
+        tot_a = sum(m["assists"] for m in counted)
+        avg_k = round(tot_k / max(1, total_games), 1) if total_games > 0 else 0.0
+        avg_d = round(tot_d / max(1, total_games), 1) if total_games > 0 else 0.0
+        avg_a = round(tot_a / max(1, total_games), 1) if total_games > 0 else 0.0
+        total_kda_ratio = round((tot_k + tot_a) / max(1, tot_d), 2) if total_games > 0 else 0.0
+        kp_values = [m["kill_participation"] for m in counted if m["kill_participation"] is not None]
+        avg_kill_part = round(sum(kp_values) / len(kp_values)) if kp_values else None
 
         # Campeones más jugados ordenados por número de partidas
         most_played = []

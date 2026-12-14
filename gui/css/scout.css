@@ -92,3 +92,10 @@
     align-items: center;
     gap: 12px;
 }
+
+/* En partida / carga: Build en Vivo y Estrategia arriba del todo para Alt-Tab sin scroll */
+#scoutActiveContent.phase-in-game {
+    flex-direction: column;
+}
+#scoutActiveContent.phase-in-game #liveBuildCard { order: -2; }
+#scoutActiveContent.phase-in-game #gamePlanCard { order: -1; }

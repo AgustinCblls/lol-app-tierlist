@@ -9,11 +9,7 @@ echo.
 
 call "%~dp0setup_env.bat" || (pause & exit /b 1)
 
-".venv\Scripts\python.exe" -m PyInstaller --noconfirm --onedir --windowed --name "LoLCompanion" ^
-    --add-data "gui;gui" ^
-    --add-data "champions_cache.json;." ^
-    --add-data "champions_folder_cache.json;." ^
-    app_gui.py
+".venv\Scripts\python.exe" -m PyInstaller --noconfirm LoLCompanion.spec
 
 if %ERRORLEVEL% EQU 0 (
     rem La configuración (atajo y API keys) vive en %APPDATA%\LoLCompanion: no se copia nada al .exe

@@ -2,6 +2,7 @@
 // adelantar un situacional. Sale de lo que el juego publica en su API local (lo mismo que ves con Tab).
 let liveBuildLoading = false;
 let liveBuildTicks = 0;
+let liveBuildLastKey = '';
 
 function liveBuildCard() {
     return document.getElementById('liveBuildCard');
@@ -10,6 +11,7 @@ function liveBuildCard() {
 function hideLiveBuild() {
     const card = liveBuildCard();
     if (card) card.style.display = 'none';
+    liveBuildLastKey = '';
 }
 
 function liveClock(seconds) {
@@ -84,6 +86,9 @@ function renderLiveBuild(d) {
     const card = liveBuildCard();
     if (!card) return;
     if (!d || d.status !== 'ok') return hideLiveBuild();
+    const key = JSON.stringify(d);
+    if (key === liveBuildLastKey && card.style.display === 'block') return;
+    liveBuildLastKey = key;
     card.style.display = 'block';
     const source = { ia: 'build de la IA', lolalytics: 'build de Lolalytics (sin build de la IA)' }[d.source] || '';
     card.innerHTML = `
@@ -108,7 +113,8 @@ function loadLiveBuild() {
     }).catch(() => { liveBuildLoading = false; });
 }
 
-// Al volver a la app (por ejemplo con el atajo) se actualiza al momento
+// Al volver a la app (por ejemplo con el atajo) se actualiza al momento si Scouting está visible
 window.addEventListener('focus', () => {
-    if (typeof lastScoutedPhase !== 'undefined' && lastScoutedPhase === 'in_game') loadLiveBuild();
+    const scoutActive = document.getElementById('scout-tab')?.classList.contains('active');
+    if (scoutActive && typeof lastScoutedPhase !== 'undefined' && lastScoutedPhase === 'in_game') loadLiveBuild();
 });

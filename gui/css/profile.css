@@ -344,11 +344,11 @@
 
 .match-card {
     display: grid;
-    grid-template-columns: 85px 125px 115px 95px minmax(130px, 1fr);
-    gap: 10px;
+    grid-template-columns: 76px minmax(105px, 122px) 94px 98px minmax(110px, 1fr);
+    gap: 8px;
     align-items: center;
     border-radius: 8px;
-    padding: 10px 12px;
+    padding: 10px;
     transition: transform 0.15s, border-color 0.15s;
     min-width: 0;
 }
@@ -369,11 +369,18 @@
     border-left: 5px solid #f43f5e;
 }
 
+.match-card.remake {
+    background: rgba(148, 163, 184, 0.08);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    border-left: 5px solid #64748b;
+}
+
 .match-info-col {
     display: flex;
     flex-direction: column;
     gap: 2px;
     font-size: 11px;
+    min-width: 0;
 }
 
 .match-queue-name {
@@ -393,6 +400,7 @@
 
 .match-card.win .match-result-text { color: #38bdf8; }
 .match-card.defeat .match-result-text { color: #f43f5e; }
+.match-card.remake .match-result-text { color: #94a3b8; }
 
 .match-duration {
     color: #94a3b8;
@@ -402,7 +410,8 @@
 .match-champ-col {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
+    min-width: 0;
 }
 
 .match-avatar-wrapper {
@@ -553,4 +562,27 @@
     border-radius: 6px;
     padding: 4px 8px;
     display: inline-block;
+}
+
+@media (max-width: 1220px) {
+    .profile-main-layout {
+        grid-template-columns: 220px minmax(0, 1fr);
+        gap: 12px;
+    }
+
+    .recent-summary-card {
+        grid-template-columns: 116px 132px minmax(0, 1fr) 118px;
+        gap: 10px;
+        padding: 12px;
+    }
+}
+
+@media (max-width: 1020px) {
+    .profile-main-layout {
+        grid-template-columns: 1fr;
+    }
+
+    .recent-summary-card {
+        grid-template-columns: 1fr 1fr;
+    }
 }

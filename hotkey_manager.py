@@ -8,8 +8,8 @@ from config import get_setting, set_setting
 
 log = logging.getLogger(__name__)
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 # Constantes Win32
 MOD_ALT = 0x0001
@@ -42,8 +42,25 @@ user32.SetWindowsHookExW.restype = wintypes.HHOOK
 user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
 user32.CallNextHookEx.restype = LRESULT
 user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+user32.RegisterHotKey.restype = wintypes.BOOL
+user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype = wintypes.BOOL
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = wintypes.BOOL
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostThreadMessageW.restype = wintypes.BOOL
+user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.TranslateMessage.restype = wintypes.BOOL
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.DispatchMessageW.restype = LRESULT
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
 
 def _pressed(vk: int) -> bool:
@@ -225,8 +242,13 @@ class GlobalHotkeyManager:
         self.ready_event.set()
 
         msg = wintypes.MSG()
-        # GetMessageW bloquea sin uso de CPU hasta que Windows entrega un mensaje
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
+        # GetMessageW bloquea sin uso de CPU: > 0 mensaje normal, 0 = WM_QUIT, -1 = error
+        while True:
+            ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if ret <= 0:
+                if ret < 0:
+                    log.warning("GetMessageW devolvió error (%s); cerrando bucle de atajos.", ctypes.get_last_error())
+                break
             if msg.message in (WM_HOTKEY, WM_HOOK_HOTKEY):
                 self._fire()
             elif msg.message == WM_RELOAD_HOTKEY and self._pending_hotkey:
@@ -248,8 +270,11 @@ class GlobalHotkeyManager:
         user32.UnregisterHotKey(None, HOTKEY_ID)
         if self._hook:
             user32.UnhookWindowsHookEx(self._hook)
+            self._hook = None
 
     def stop(self):
-        """Detiene el listener cerrando la cola de mensajes."""
+        """Detiene el listener cerrando la cola de mensajes y esperando la limpieza del hook."""
         if self.thread_id:
             user32.PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0)
+        if self.thread and self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join(timeout=1.5)

@@ -21,6 +21,11 @@
     box-shadow: 0 4px 20px rgba(244, 63, 94, 0.08);
 }
 
+.autopsy-card.remake-border {
+    border-color: rgba(148, 163, 184, 0.35);
+    box-shadow: 0 4px 20px rgba(148, 163, 184, 0.06);
+}
+
 .autopsy-header {
     display: flex;
     justify-content: space-between;
@@ -86,6 +91,10 @@
 
 .autopsy-verdict.defeat-verdict {
     border-left-color: #f43f5e;
+}
+
+.autopsy-verdict.remake-verdict {
+    border-left-color: #64748b;
 }
 
 .autopsy-grid {

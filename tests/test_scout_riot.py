@@ -122,3 +122,82 @@ def test_bots_and_nameless_players_get_empty_profiles(monkeypatch):
     hidden = scout._scout_entry({"name": "", "puuid": "", "position": "", "champion_name": "Zed",
                                  "champion_id": 238, "is_me": False, "is_ally": False})
     assert hidden["name"] == "Jugador sin nombre" and hidden["has_data"] is False
+
+
+def test_riot_validate_returns_none_offline_and_preserves_status(monkeypatch):
+    client = RiotAPIClient(api_key="RGAPI-test")
+    monkeypatch.setattr(client.session, "get",
+                        lambda *a, **k: SimpleNamespace(status_code=503, headers={}, json=lambda: {}))
+    assert client.validate() is None
+    scout = make_scout(monkeypatch, client)
+    assert scout.riot_status(validate=True)["valid"] is None
+
+    # Si antes fue rechazada (403) y ahora hay 503, sigue devolviendo None sin marcarla válida
+    client.key_invalid = True
+    assert client.validate() is None
+    assert client.key_invalid is True
+
+
+def test_scout_puuid_respects_lcu_vs_riot_scope(monkeypatch):
+    riot = FakeRiot()
+    riot.get_league_entries_by_puuid = lambda p: riot.calls.append(("league", p)) or [
+        {"queueType": "RANKED_SOLO_5x5", "tier": "EMERALD", "rank": "II", "leaguePoints": 50, "wins": 10, "losses": 5}]
+    riot.get_recent_matches = lambda p, count=10: riot.calls.append(("matches", p)) or []
+    scout = make_scout(monkeypatch, riot)
+    lcu_endpoints = []
+    monkeypatch.setattr(scout.lcu, "request", lambda m, ep, **k: lcu_endpoints.append(ep) or None)
+
+    # PUUID de origen 'riot': nunca lo manda a /lol-ranked ni /lol-match-history del LCU
+    prof = scout.scout_puuid("riot-p1", summoner_name="P1#LAS", assigned_position="top", puuid_source="riot")
+    assert prof["rank"]["tier"] == "EMERALD"
+    assert not any("riot-p1" in ep for ep in lcu_endpoints)
+
+    # PUUID de origen 'lcu': nunca lo manda directamente a Riot API; traduce primero por account-v1
+    riot.calls.clear()
+    prof2 = scout.scout_puuid("lcu-xyz", summoner_name="Otro#LAS", assigned_position="mid", puuid_source="lcu")
+    assert prof2["rank"]["tier"] == "EMERALD"
+    assert ("account", "Otro", "LAS") in riot.calls
+    assert ("league", "riot-Otro") in riot.calls
+    assert not any(c[1] == "lcu-xyz" for c in riot.calls)
+
+
+def test_live_client_decodes_unicode_active_player_name(monkeypatch):
+    scout = make_scout(monkeypatch, None)
+    players = [
+        {"riotId": "Rival#LAS", "championName": "Zed", "rawChampionName": "game_character_displayname_Zed",
+         "team": "ORDER", "position": "MIDDLE", "summonerSpells": {}},
+        {"riotId": "Sofía#LAS", "championName": "Lux", "rawChampionName": "game_character_displayname_Lux",
+         "team": "CHAOS", "position": "MIDDLE", "summonerSpells": {}},
+    ]
+
+    def fake_get(url, timeout=1):
+        if url.endswith("/playerlist"):
+            return SimpleNamespace(status_code=200, json=lambda: players)
+        if url.endswith("/activeplayername"):
+            # El juego suele devolver escapes Unicode JSON (\u00ed)
+            return SimpleNamespace(status_code=200, text='"Sof\\u00eda#LAS"', json=lambda: "Sofía#LAS")
+        return SimpleNamespace(status_code=404)
+
+    monkeypatch.setattr(scout._live_session, "get", fake_get)
+    entries = scout._roster_from_live_client("lcu-me")
+    me = next(e for e in entries if e["is_me"])
+    enemy = next(e for e in entries if not e["is_me"])
+    assert me["name"] == "Sofía#LAS" and me["is_ally"] is True and enemy["is_ally"] is False
+
+
+def test_refresh_positions_clears_inferred_when_prediction_was_right(monkeypatch):
+    scout = make_scout(monkeypatch, None)
+    # Ya dedujimos bien (Lux mid, Zed mid), pero siguen marcados position_inferred=True
+    data = {
+        "status": "in_game",
+        "allies": [{"champion_id": 99, "champion_name": "Lux", "assigned_position": "middle", "position_inferred": False}],
+        "enemies": [{"champion_id": 238, "champion_name": "Zed", "assigned_position": "middle", "position_inferred": True}],
+    }
+    monkeypatch.setattr(scout, "_roster_from_live_client", lambda _: [
+        {"champion_id": 99, "position": "middle", "is_ally": True},
+        {"champion_id": 238, "position": "middle", "is_ally": False},
+    ])
+    refreshed = scout._refresh_positions(data)
+    assert refreshed is not None
+    assert refreshed["enemies"][0]["assigned_position"] == "middle"
+    assert refreshed["enemies"][0]["position_inferred"] is False

@@ -218,3 +218,123 @@ def test_end_of_game_keeps_last_texts(monkeypatch, tmp_path):
     assert shown["status"] == "last_game" and len(shown["enemies"]) == 5
     assert api.get_game_plan()["plan"] == "p"
     assert api.get_draft_verdict()["ai"]["headline"] == "h" and api.get_pick_advice()["ai"]["summary"] == "Lux"
+
+
+def test_champion_trade_in_finalization_retriggers_ai_verdict(monkeypatch):
+    monkeypatch.setattr(app_gui, "get_ddragon", lambda: SimpleNamespace(champion_name=NAMES.get))
+    sess = [session()]
+    api, calls = make_api(sess, {"status": "ok", "headline": "h", "win_condition": "w", "generated_at": 1})
+    api._apply_lock = threading.Lock()
+    api.get_draft_verdict()
+    wait(api)
+    assert len(calls) == 1
+
+    # Dos aliados (Malphite y Wukong) intercambian campeones, pero yo sigo siendo Lux mid: no gasta cuota
+    s_other_trade = session()
+    s_other_trade["myTeam"][0]["championId"], s_other_trade["myTeam"][1]["championId"] = 62, 54
+    sess[0] = s_other_trade
+    api.get_draft_verdict()
+    wait(api)
+    assert len(calls) == 1
+
+    # Yo (cellId 2) intercambio Lux (99) por Zed (238): sí vuelve a pedir veredicto y runas
+    s_my_trade = session()
+    s_my_trade["myTeam"][2]["championId"], s_my_trade["myTeam"][4]["championId"] = 238, 99
+    sess[0] = s_my_trade
+    api.get_draft_verdict()
+    wait(api)
+    assert len(calls) == 2
+
+
+def test_apply_ai_runes_checks_session_and_persists_manual_status(monkeypatch):
+    monkeypatch.setattr(app_gui, "get_ddragon", lambda: SimpleNamespace(champion_name=NAMES.get))
+    rune_payload = {"name": "IA: Lux", "primaryStyleId": 8200, "subStyleId": 8300,
+                    "selectedPerkIds": [8229, 8226, 8210, 8237, 8304, 8347, 5008, 5008, 5001]}
+    ai_runes = {"primary_style": "Sorcery", "secondary_style": "Inspiration", "keystone": {"id": 8229, "name": "Comet"},
+                "primary": [], "secondary": [], "shards": [], "reason": "r", "changed": True, "lcu_payload": rune_payload}
+    sess = [session()]
+    api, _ = make_api(sess, {"status": "ok", "headline": "h", "win_condition": "w", "runes": ai_runes, "generated_at": 1})
+    applied = []
+    api._apply_lock = threading.Lock()
+    api._auto_runes_enabled = False
+    api._lcu = SimpleNamespace(
+        get_champ_select_session=lambda: sess[0],
+        apply_rune_page=lambda *args: applied.append(args) or True,
+    )
+
+    api.get_draft_verdict()
+    wait(api)
+
+    # En otra selección (gameId distinto) no debe aplicar runas del draft anterior
+    sess[0] = {**session(), "gameId": 999}
+    stale = api.apply_ai_runes()
+    assert stale["ok"] is False and applied == []
+
+    # En la sesión actual sí las aplica y marca applied=True (mode='manual') para los polls siguientes
+    sess[0] = session()
+    ok = api.apply_ai_runes()
+    assert ok["ok"] is True and len(applied) == 1
+    polled = api.get_draft_verdict()
+    assert polled["ai"]["runes"]["applied"] is True
+    assert polled["ai"]["runes"]["applied_mode"] == "manual"
+
+
+def test_background_champ_select_triggers_verdict_and_retries_failed_auto_runes(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import config
+    monkeypatch.setattr(app_gui, "get_ddragon", lambda: SimpleNamespace(champion_name=NAMES.get))
+    sess = session()
+    rune_payload = {"name": "IA: Lux", "primaryStyleId": 8200, "subStyleId": 8300,
+                    "selectedPerkIds": [8229, 8226, 8210, 8237, 8304, 8347, 5008, 5008, 5001]}
+    ai_runes = {"lcu_payload": rune_payload, "changed": True}
+    api, calls = make_api([sess], {"status": "ok", "headline": "h", "win_condition": "w", "runes": ai_runes, "generated_at": 1})
+    api._verdict_bg_keys = set()
+    api._apply_lock = threading.Lock()
+    api._apply_state_lock = threading.Lock()
+    api._last_applied_key = None
+    api._phase = "ChampSelect"
+    api._auto_runes_enabled = True
+    ai_applied = []
+    api._lcu = SimpleNamespace(
+        get_champ_select_session=lambda: sess,
+        get_my_champ_select_status=lambda s: {"is_locked_in": True, "champion_id": 99, "champion_name": "Lux", "role": s["myTeam"][2]["assignedPosition"]},
+        apply_rune_page=lambda *args: ai_applied.append(args) or True,
+    )
+    build_calls = []
+    outcomes = [False, True, True]
+    api._apply_build_for = lambda champ, cid, role: build_calls.append((champ, cid, role)) or outcomes.pop(0)
+    api._apply_executor = ThreadPoolExecutor(max_workers=1)
+
+    try:
+        # Evento WebSocket (aunque el usuario esté en otra pestaña): dispara veredicto + auto-runas IA y Lolalytics
+        api._handle_champ_select(sess)
+        for _ in range(80):
+            if calls and not api._verdict_pending and build_calls:
+                break
+            time.sleep(0.02)
+        api._apply_executor.shutdown(wait=True)
+        assert len(calls) == 1 and len(ai_applied) == 1
+        # Primer intento de _apply_build_for devolvió False -> _last_applied_key se libera para reintentar
+        assert api._last_applied_key is None
+
+        api._apply_executor = ThreadPoolExecutor(max_workers=1)
+        api._handle_champ_select(sess)
+        api._apply_executor.shutdown(wait=True)
+        assert len(build_calls) == 2 and api._last_applied_key == (99, "middle")
+
+        # Cambio de rol con el mismo campeón (Lux middle -> Lux support) vuelve a inyectar
+        sess_role_swap = session()
+        sess_role_swap["myTeam"][2]["assignedPosition"] = "utility"
+        api._apply_executor = ThreadPoolExecutor(max_workers=1)
+        api._handle_champ_select(sess_role_swap)
+        api._apply_executor.shutdown(wait=True)
+        assert len(build_calls) == 3 and api._last_applied_key == (99, "utility")
+    finally:
+        api._apply_executor.shutdown(wait=True)
+
+    # Persistencia de Auto-Runas en config.json
+    assert api.set_auto_runes(False) is False
+    assert api.get_auto_runes() is False
+    assert config.get_setting("auto_runes") is False
+    assert api.set_auto_runes(True) is True
+    assert config.get_setting("auto_runes") is True

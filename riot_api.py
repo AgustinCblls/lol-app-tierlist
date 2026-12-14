@@ -108,7 +108,11 @@ class RiotAPIClient:
 
             if res.status_code == 200:
                 self.key_invalid = False
-                return res.json()
+                try:
+                    return res.json()
+                except ValueError as e:
+                    log.warning("Respuesta JSON inválida de Riot API en %s: %s", endpoint, e)
+                    return None
             if res.status_code == 404:
                 return None
             if res.status_code in (401, 403):
@@ -117,7 +121,10 @@ class RiotAPIClient:
                 self.key_invalid = True
                 return None
             if res.status_code == 429 and attempt < self.MAX_RETRIES_429:
-                retry_after = float(res.headers.get("Retry-After", "1") or 1)
+                try:
+                    retry_after = float(res.headers.get("Retry-After", "1") or 1)
+                except (TypeError, ValueError):
+                    retry_after = 1.0
                 if retry_after > 10:
                     log.warning("Riot API 429: Retry-After de %ss, se omite %s", retry_after, endpoint)
                     return None
@@ -128,10 +135,21 @@ class RiotAPIClient:
             return None
         return None
 
-    def validate(self) -> bool:
-        """Comprueba la key con un endpoint barato (estado del servidor). False si es inválida o no hay red."""
+    def validate(self) -> Optional[bool]:
+        """
+        Comprueba la key con un endpoint barato (estado del servidor).
+        True: válida; False: rechazada (401/403); None: no se pudo comprobar (sin red, timeout o 5xx).
+        """
+        prev_invalid = self.key_invalid
         self.key_invalid = False
-        return self._get(self.platform, "/lol/status/v4/platform-data") is not None
+        data = self._get(self.platform, "/lol/status/v4/platform-data")
+        if data is not None:
+            return True
+        if self.key_invalid:
+            return False
+        # Error transitorio (sin red, 5xx, 429): no borrar un rechazo previo ni afirmar que es válida
+        self.key_invalid = prev_invalid
+        return None
 
     def get_account_by_riot_id(self, game_name: str, tag_line: str) -> Optional[Dict[str, Any]]:
         """

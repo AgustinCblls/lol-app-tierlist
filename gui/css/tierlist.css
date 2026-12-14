@@ -3,7 +3,32 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 20px;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 16px;
+}
+
+.tierlist-right-controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.tier-search-input {
+    background: #111827;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 6px 12px;
+    color: #f1f5f9;
+    font-size: 12px;
+    width: 190px;
+    transition: border-color 0.15s;
+}
+
+.tier-search-input:focus {
+    border-color: #38bdf8;
+    outline: none;
 }
 
 .lane-filters {
@@ -24,6 +49,7 @@
     background: transparent;
     border: none;
     cursor: pointer;
+    user-select: none;
     transition: all 0.15s;
 }
 
@@ -49,7 +75,8 @@
     background: #111827;
     border-radius: 12px;
     border: 1px solid #1f2937;
-    overflow: hidden;
+    overflow: auto;
+    max-height: calc(100vh - 170px);
 }
 
 .meta-tier-table {
@@ -59,14 +86,17 @@
     font-size: 13px;
 }
 
-.meta-tier-table th {
+.meta-tier-table thead th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
     background: #182234;
-    padding: 12px 14px;
+    padding: 12px 10px;
     font-weight: 700;
     color: #94a3b8;
     text-transform: uppercase;
     font-size: 11px;
-    letter-spacing: 0.5px;
+    letter-spacing: 0.4px;
     border-bottom: 1px solid #1f2937;
     cursor: pointer;
     user-select: none;
@@ -74,54 +104,54 @@
     white-space: nowrap;
 }
 
-.meta-tier-table th:hover {
+.meta-tier-table thead th:hover {
     background: #1e2d42;
     color: #ffffff;
 }
 
-.meta-tier-table th.sort-active {
+.meta-tier-table thead th.sort-active {
     color: #38bdf8;
     background: #1a283b;
     border-bottom: 2px solid #38bdf8;
 }
 
-.meta-tier-table th .sort-icon {
+.meta-tier-table thead th .sort-icon {
     display: inline-block;
-    margin-left: 6px;
+    margin-left: 4px;
     font-size: 11px;
     color: #64748b;
     transition: color 0.15s;
 }
 
-.meta-tier-table th.sort-active .sort-icon {
+.meta-tier-table thead th.sort-active .sort-icon {
     color: #38bdf8;
     font-weight: 800;
 }
 
 .meta-tier-table td {
-    padding: 10px 14px;
+    padding: 10px 12px;
     border-bottom: 1px solid #1f2937;
     color: #cbd5e1;
 }
 
-.meta-tier-table tr:hover {
-    background: rgba(56, 189, 248, 0.05);
+.meta-tier-table tbody tr:hover {
+    background: rgba(56, 189, 248, 0.06);
     cursor: pointer;
 }
 
-/* Distribución exacta y proporcional de columnas */
+/* Distribución con ancho mínimo seguro en Rank/Tier para no recortar cabeceras a 1080px */
 .meta-tier-table .col-rank {
-    width: 8%;
+    width: 74px;
     text-align: center;
 }
 
 .meta-tier-table .col-tier {
-    width: 9%;
+    width: 74px;
     text-align: center;
 }
 
 .meta-tier-table .col-champ {
-    width: 27%;
+    width: 28%;
     text-align: left;
 }
 
@@ -131,80 +161,24 @@
 }
 
 .meta-tier-table .col-wr {
-    width: 16%;
+    width: 18%;
     text-align: center;
 }
 
 .meta-tier-table .col-pr {
-    width: 14%;
+    width: 13%;
     text-align: center;
 }
 
 .meta-tier-table .col-br {
-    width: 14%;
+    width: 13%;
     text-align: center;
-}
-
-table {
-    width: 100%;
-    border-collapse: collapse;
-    text-align: left;
-    font-size: 13px;
-}
-
-th {
-    background: #182234;
-    padding: 12px 16px;
-    font-weight: 700;
-    color: #94a3b8;
-    text-transform: uppercase;
-    font-size: 11px;
-    letter-spacing: 0.5px;
-    border-bottom: 1px solid #1f2937;
-    cursor: pointer;
-    user-select: none;
-    transition: background 0.15s, color 0.15s;
-}
-
-th:hover {
-    background: #1e2d42;
-    color: #ffffff;
-}
-
-th.sort-active {
-    color: #38bdf8;
-    background: #1a283b;
-    border-bottom: 2px solid #38bdf8;
-}
-
-th .sort-icon {
-    display: inline-block;
-    margin-left: 6px;
-    font-size: 11px;
-    color: #64748b;
-    transition: color 0.15s;
-}
-
-th.sort-active .sort-icon {
-    color: #38bdf8;
-    font-weight: 800;
-}
-
-td {
-    padding: 12px 16px;
-    border-bottom: 1px solid #1f2937;
-    color: #cbd5e1;
-}
-
-tr:hover {
-    background: rgba(255, 255, 255, 0.03);
-    cursor: pointer;
 }
 
 .champ-cell {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
     font-weight: 600;
 }
 
@@ -214,21 +188,37 @@ tr:hover {
     border-radius: 50%;
     border: 2px solid #334155;
     background: #1e293b;
+    flex-shrink: 0;
 }
 
 .tier-badge {
     display: inline-block;
-    padding: 2px 8px;
+    min-width: 34px;
+    padding: 2px 7px;
     border-radius: 4px;
     font-weight: 800;
     font-size: 11px;
     text-align: center;
+    background: #334155;
+    color: #e2e8f0;
 }
 
-.tier-S-plus { background: #e11d48; color: #fff; }
-.tier-S { background: #d97706; color: #fff; }
-.tier-A { background: #2563eb; color: #fff; }
-.tier-B { background: #475569; color: #fff; }
+/* Los 15 tiers de Lolalytics (S+ hasta D-) */
+.tier-S-plus  { background: #e11d48; color: #fff; }
+.tier-S       { background: #d97706; color: #fff; }
+.tier-S-minus { background: #b45309; color: #fef3c7; }
+.tier-A-plus  { background: #2563eb; color: #fff; }
+.tier-A       { background: #1d4ed8; color: #dbeafe; }
+.tier-A-minus { background: #1e40af; color: #bfdbfe; }
+.tier-B-plus  { background: #0f766e; color: #ccfbf1; }
+.tier-B       { background: #475569; color: #f1f5f9; }
+.tier-B-minus { background: #334155; color: #cbd5e1; }
+.tier-C-plus  { background: #52525b; color: #e4e4e7; }
+.tier-C       { background: #3f3f46; color: #d4d4d8; }
+.tier-C-minus { background: #27272a; color: #a1a1aa; }
+.tier-D-plus  { background: #7f1d1d; color: #fecaca; }
+.tier-D       { background: #5c1919; color: #fca5a5; }
+.tier-D-minus { background: #450a0a; color: #f87171; }
 
 .wr-green { color: #22c55e; font-weight: 700; }
 .wr-red { color: #ef4444; font-weight: 700; }

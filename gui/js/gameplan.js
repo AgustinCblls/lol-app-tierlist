@@ -11,6 +11,8 @@ const gamePlanState = {
     forcedPending: false,   // el usuario pidió regenerar mientras había otra petición en curso
     startedAt: 0,
     timer: null,
+    watchdog: null,
+    loadingRendered: false,
     requestId: 0,
     lastData: null,         // última respuesta mostrada (plan, error, espera...)
     collapsed: false,
@@ -23,6 +25,14 @@ function gamePlanCard() {
 function hideGamePlan() {
     const card = gamePlanCard();
     if (card) card.style.display = 'none';
+    clearInterval(gamePlanState.timer);
+    clearTimeout(gamePlanState.watchdog);
+    gamePlanState.timer = null;
+    gamePlanState.watchdog = null;
+    gamePlanState.loading = false;
+    gamePlanState.forcedPending = false;
+    gamePlanState.loadingRendered = false;
+    gamePlanState.requestId++;
     gamePlanState.lastData = null;
 }
 
@@ -143,7 +153,8 @@ function gamePlanPowerChart(power) {
     if (!power || !power.ally || !power.enemy) return '';
     const W = 240, H = 130, L = 26, R = 12, T = 12, B = 26;
     const xs = [L, (L + W - R) / 2, W - R];
-    const y = v => T + (5 - v) * (H - T - B) / 4;
+    const clamp = v => Math.max(1, Math.min(5, Number(v) || 3));
+    const y = v => T + (5 - clamp(v)) * (H - T - B) / 4;
     const pts = team => ['early', 'mid', 'late'].map((k, i) => `${xs[i]},${y(team[k])}`).join(' ');
     const dots = (team, cls) => ['early', 'mid', 'late'].map((k, i) => `<circle class="${cls}" cx="${xs[i]}" cy="${y(team[k])}" r="3.5"/>`).join('');
     const grid = [1, 2, 3, 4, 5].map(v => `<line class="gp-grid" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/>`).join('');
@@ -266,14 +277,24 @@ function gamePlanBuildHtml(build) {
 }
 
 function injectAiBuild() {
-    const status = document.getElementById('injectAiBuildStatus');
+    if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.inject_ai_item_set) return;
     const btn = document.getElementById('injectAiBuildBtn');
     if (btn) btn.disabled = true;
     window.pywebview.api.inject_ai_item_set().then(res => {
-        if (btn) btn.disabled = false;
-        if (status) {
+        const curBtn = document.getElementById('injectAiBuildBtn');
+        const status = document.getElementById('injectAiBuildStatus');
+        if (curBtn) curBtn.disabled = false;
+        if (status && res) {
             status.className = res.ok ? 'gp-status' : 'gp-status error';
-            status.innerText = res.message;
+            status.innerText = res.message || '';
+        }
+    }).catch(() => {
+        const curBtn = document.getElementById('injectAiBuildBtn');
+        const status = document.getElementById('injectAiBuildStatus');
+        if (curBtn) curBtn.disabled = false;
+        if (status) {
+            status.className = 'gp-status error';
+            status.innerText = 'Error al inyectar la build en la tienda.';
         }
     });
 }
@@ -320,14 +341,35 @@ function renderGamePlanCard() {
 function finishGamePlanRequest(requestId, data) {
     if (requestId !== gamePlanState.requestId) return;  // respuesta de una petición ya descartada
     gamePlanState.loading = false;
+    gamePlanState.loadingRendered = false;
     clearInterval(gamePlanState.timer);
+    clearTimeout(gamePlanState.watchdog);
     gamePlanState.timer = null;
+    gamePlanState.watchdog = null;
     if (data) gamePlanState.lastData = data;
     if (gamePlanState.forcedPending) {
         gamePlanState.forcedPending = false;
         return loadGamePlan(true);
     }
     renderGamePlanCard();
+}
+
+// Actualiza solo el texto del contador cada segundo sin destruir el DOM de la tarjeta
+function tickGamePlanTimer() {
+    if (!gamePlanState.loading) return;
+    if (Date.now() - gamePlanState.startedAt <= 700) return;
+    if (!gamePlanState.loadingRendered) {
+        gamePlanState.loadingRendered = true;
+        renderGamePlanCard();
+        return;
+    }
+    const btn = document.getElementById('gamePlanBtn');
+    if (btn && btn.disabled) {
+        const secs = Math.floor((Date.now() - gamePlanState.startedAt) / 1000);
+        btn.textContent = `⏳ Generando… ${secs}s`;
+    } else {
+        renderGamePlanCard();
+    }
 }
 
 // force=true: pedir aunque falten picks rivales, ya haya un plan o la última petición haya fallado
@@ -344,22 +386,22 @@ function loadGamePlan(force = false) {
 
     const requestId = ++gamePlanState.requestId;
     gamePlanState.loading = true;
+    gamePlanState.loadingRendered = false;
     gamePlanState.startedAt = Date.now();
     // Las peticiones automáticas suelen responder al instante desde la caché: solo se muestra
     // el estado "generando" si tarda más de un momento o si la pidió el usuario
-    if (force) renderGamePlanCard();
-    gamePlanState.timer = setInterval(() => {
-        if (Date.now() - gamePlanState.startedAt > 700) renderGamePlanCard();
-    }, 1000);
-    const watchdog = setTimeout(() => finishGamePlanRequest(requestId, {
+    if (force) {
+        gamePlanState.loadingRendered = true;
+        renderGamePlanCard();
+    }
+    gamePlanState.timer = setInterval(tickGamePlanTimer, 1000);
+    gamePlanState.watchdog = setTimeout(() => finishGamePlanRequest(requestId, {
         status: 'error', message: 'La IA tardó demasiado en responder. Pulsa «Reintentar».'
     }), GAME_PLAN_TIMEOUT_MS);
 
     window.pywebview.api.get_game_plan(force).then(data => {
-        clearTimeout(watchdog);
         finishGamePlanRequest(requestId, data);
     }).catch(err => {
-        clearTimeout(watchdog);
         finishGamePlanRequest(requestId, { status: 'error', message: String(err) });
     });
 }

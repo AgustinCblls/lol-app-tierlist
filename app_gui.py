@@ -2,17 +2,18 @@ import os
 import sys
 import time
 import ctypes
+from ctypes import wintypes
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 import webview
 
 from ai_history import AIHistory
 from app_logging import setup_logging
 from cache import TTLCache
-from config import set_setting
+from config import get_setting, set_setting
 from ddragon import get_ddragon
 from game_plan import GamePlanService
 from hotkey_manager import GlobalHotkeyManager
@@ -31,11 +32,80 @@ log = logging.getLogger("app")
 
 WINDOW_TITLE = "LoL Companion - Lolalytics & LCU"
 POLL_INTERVAL = 3.0
+SINGLE_INSTANCE_MUTEX = "Local\\LoLCompanion_SingleInstance"
 
-# Constantes Win32
+# Constantes Win32 (64-bit safe)
 SW_MINIMIZE, SW_RESTORE = 6, 9
-HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
+HWND_TOPMOST = ctypes.c_void_p(-1)
+HWND_NOTOPMOST = ctypes.c_void_p(-2)
 SWP_NOSIZE, SWP_NOMOVE, SWP_SHOWWINDOW = 0x0001, 0x0002, 0x0040
+ERROR_ALREADY_EXISTS = 183
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+_user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+_user32.FindWindowW.restype = wintypes.HWND
+_user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+_user32.GetWindowTextLengthW.restype = ctypes.c_int
+_user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetWindowTextW.restype = ctypes.c_int
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32.IsWindowVisible.argtypes = [wintypes.HWND]
+_user32.IsWindowVisible.restype = wintypes.BOOL
+_user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+_user32.EnumWindows.restype = wintypes.BOOL
+_user32.GetForegroundWindow.argtypes = []
+_user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.IsIconic.argtypes = [wintypes.HWND]
+_user32.IsIconic.restype = wintypes.BOOL
+_user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.ShowWindow.restype = wintypes.BOOL
+_user32.SetWindowPos.argtypes = [
+    wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
+]
+_user32.SetWindowPos.restype = wintypes.BOOL
+_user32.BringWindowToTop.argtypes = [wintypes.HWND]
+_user32.BringWindowToTop.restype = wintypes.BOOL
+_user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+_user32.SetForegroundWindow.restype = wintypes.BOOL
+_user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+_user32.AttachThreadInput.restype = wintypes.BOOL
+_user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+_user32.SwitchToThisWindow.restype = None
+_user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+_user32.keybd_event.restype = None
+
+_kernel32.GetCurrentThreadId.argtypes = []
+_kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.CreateMutexW.restype = wintypes.HANDLE
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+def _acquire_single_instance_mutex(name: str = SINGLE_INSTANCE_MUTEX) -> Tuple[Optional[int], bool]:
+    """Intenta adquirir el mutex de instancia única. Devuelve (handle, already_running)."""
+    ctypes.set_last_error(0)
+    handle = _kernel32.CreateMutexW(None, False, name)
+    err = ctypes.get_last_error()
+    if not handle:
+        return None, False
+    if err == ERROR_ALREADY_EXISTS:
+        _kernel32.CloseHandle(handle)
+        return None, True
+    return handle, False
+
+
+def _release_single_instance_mutex(handle: Optional[int]) -> None:
+    if handle:
+        try:
+            _kernel32.CloseHandle(handle)
+        except Exception:
+            pass
 
 
 class AppAPI:
@@ -73,8 +143,10 @@ class AppAPI:
         self._verdict_local: Dict[str, Dict[str, Any]] = {}   # draft_key -> veredicto local
         self._verdict_ai: Dict[str, Dict[str, Any]] = {}      # draft_key -> respuesta (o error) de la IA
         self._verdict_pending: set = set()
+        self._verdict_bg_keys: set = set()
         self._verdict_session = None
         self._verdict_auto_done = False
+        self._verdict_auto_my_pick = None
         self._last_verdict: Optional[Dict[str, Any]] = None   # para la estrategia de la pantalla de carga
         # Lo último que se mostró del draft (picks y veredicto): se guarda con la partida para seguir viéndolo
         self._draft_memory: Dict[str, Any] = {}
@@ -83,8 +155,9 @@ class AppAPI:
         self._postgame_snapshot = SnapshotStore("last_postgame")
         self._game_snapshot = SnapshotStore("last_game")
         self._showing_last_game = False
-        self._auto_runes_enabled = True
-        self._last_applied_champ_id: Optional[int] = None
+        self._auto_runes_enabled = bool(get_setting("auto_runes", True))
+        self._last_applied_key: Optional[tuple] = None
+        self._apply_state_lock = threading.Lock()
         self._window = None
         self._ws_client = None
         # Fase del cliente que mantienen los eventos del WebSocket (None = desconocida)
@@ -94,6 +167,8 @@ class AppAPI:
         # Un solo hilo para inyectar runas: los eventos del WebSocket no se bloquean y no hay inyecciones simultáneas
         self._apply_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="auto-runes")
         self._apply_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._shutdown_done = False
 
         self._hotkey_mgr = GlobalHotkeyManager(on_hotkey_callback=self._on_hotkey_pressed)
         self._start_background_watcher()
@@ -107,24 +182,34 @@ class AppAPI:
         self.toggle_main_window()
 
     @staticmethod
-    def _find_main_hwnd() -> int:
-        user32 = ctypes.windll.user32
-        hwnd = user32.FindWindowW(None, WINDOW_TITLE)
-        if hwnd:
-            return hwnd
+    def _window_pid(hwnd: int) -> int:
+        pid = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+
+    @classmethod
+    def _find_main_hwnd(cls, own_process_only: bool = True) -> int:
+        my_pid = os.getpid()
+        hwnd = _user32.FindWindowW(None, WINDOW_TITLE)
+        if hwnd and (not own_process_only or cls._window_pid(hwnd) == my_pid):
+            return int(hwnd)
         found: List[int] = []
 
         def enum_wnd(h, _):
-            length = user32.GetWindowTextLengthW(h)
+            if own_process_only and cls._window_pid(h) != my_pid:
+                return True
+            if not _user32.IsWindowVisible(h):
+                return True
+            length = _user32.GetWindowTextLengthW(h)
             if length > 0:
                 buf = ctypes.create_unicode_buffer(length + 1)
-                user32.GetWindowTextW(h, buf, length + 1)
+                _user32.GetWindowTextW(h, buf, length + 1)
                 if "LoL Companion" in buf.value:
-                    found.append(h)
+                    found.append(int(h))
+                    return False
             return True
 
-        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-        user32.EnumWindows(WNDENUMPROC(enum_wnd), 0)
+        _user32.EnumWindows(WNDENUMPROC(enum_wnd), 0)
         return found[0] if found else 0
 
     def _on_ui_thread(self, fn) -> bool:
@@ -169,62 +254,58 @@ class AppAPI:
         2. SwitchToThisWindow, la función que usa el propio Alt+Tab.
         3. Una pulsación de Alt sintética, que desbloquea el cambio de foco.
         """
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-
         def is_front() -> bool:
-            return user32.GetForegroundWindow() == hwnd
+            return _user32.GetForegroundWindow() == hwnd
 
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, SW_RESTORE)
+        if _user32.IsIconic(hwnd):
+            _user32.ShowWindow(hwnd, SW_RESTORE)
         # TOPMOST solo un instante para pasar por encima del juego sin quedar "siempre encima"
-        user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW)
+        _user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW)
         try:
-            foreground = user32.GetForegroundWindow()
-            fg_thread = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
-            my_thread = kernel32.GetCurrentThreadId()
-            attached = bool(fg_thread and fg_thread != my_thread and user32.AttachThreadInput(my_thread, fg_thread, True))
+            foreground = _user32.GetForegroundWindow()
+            fg_thread = _user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+            my_thread = _kernel32.GetCurrentThreadId()
+            attached = bool(fg_thread and fg_thread != my_thread and _user32.AttachThreadInput(my_thread, fg_thread, True))
             try:
-                user32.BringWindowToTop(hwnd)
-                user32.SetForegroundWindow(hwnd)
+                _user32.BringWindowToTop(hwnd)
+                _user32.SetForegroundWindow(hwnd)
             finally:
                 if attached:
-                    user32.AttachThreadInput(my_thread, fg_thread, False)
+                    _user32.AttachThreadInput(my_thread, fg_thread, False)
             if is_front():
                 return "AttachThreadInput"
 
-            user32.SwitchToThisWindow(hwnd, True)
+            _user32.SwitchToThisWindow(hwnd, True)
             time.sleep(0.05)
             if is_front():
                 return "SwitchToThisWindow"
 
             VK_MENU, KEYEVENTF_KEYUP = 0x12, 0x0002
-            user32.keybd_event(VK_MENU, 0, 0, 0)
-            user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
-            user32.SetForegroundWindow(hwnd)
+            _user32.keybd_event(VK_MENU, 0, 0, 0)
+            _user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+            _user32.SetForegroundWindow(hwnd)
             time.sleep(0.05)
             return "Alt" if is_front() else "ninguno"
         finally:
-            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW)
+            _user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW)
 
     def toggle_main_window(self):
         """Trae la ventana al frente por encima del juego o la minimiza si ya está activa."""
-        user32 = ctypes.windll.user32
         hwnd = self._find_main_hwnd()
         if not hwnd:
             log.warning("Ventana principal de LoL Companion no encontrada.")
             return
 
-        if user32.GetForegroundWindow() == hwnd and not user32.IsIconic(hwnd):
+        if _user32.GetForegroundWindow() == hwnd and not _user32.IsIconic(hwnd):
             if not self._on_ui_thread(self._minimize):
-                user32.ShowWindow(hwnd, SW_MINIMIZE)
+                _user32.ShowWindow(hwnd, SW_MINIMIZE)
             log.info("Minimizando LoL Companion (volviendo al juego)")
             return
 
         method = self._force_foreground(hwnd)
         self._on_ui_thread(self._restore_and_repaint)
         log.info("LoL Companion traído al frente (método: %s, en primer plano: %s)",
-                 method, user32.GetForegroundWindow() == hwnd)
+                 method, _user32.GetForegroundWindow() == hwnd)
 
     def get_configured_hotkey(self) -> str:
         """Devuelve la tecla de acceso rápido configurada actualmente."""
@@ -380,39 +461,124 @@ class AppAPI:
         """Inyecta una página de runas directamente en el cliente de LoL."""
         return self._lcu.apply_rune_page(page_name, primary_style_id, sub_style_id, selected_perk_ids)
 
-    def set_auto_runes(self, enabled: bool):
-        """Activa o desactiva el inyector automático de runas."""
+    def get_auto_runes(self) -> bool:
+        """Devuelve si el inyector automático de runas está activado."""
+        return bool(self._auto_runes_enabled)
+
+    def set_auto_runes(self, enabled: bool) -> bool:
+        """Activa o desactiva el inyector automático de runas (persistido en config.json)."""
         self._auto_runes_enabled = bool(enabled)
-        log.info("Auto-Runas: %s", "ACTIVADO" if enabled else "DESACTIVADO")
+        set_setting("auto_runes", self._auto_runes_enabled)
+        log.info("Auto-Runas: %s", "ACTIVADO" if self._auto_runes_enabled else "DESACTIVADO")
+        return self._auto_runes_enabled
+
+    def _apply_rune_page_locked(self, payload: Dict[str, Any]) -> bool:
+        """Aplica una página de runas serializada con _apply_lock para no pisarse con auto-runas."""
+        lock = getattr(self, "_apply_lock", None)
+        if lock is not None:
+            with lock:
+                return bool(self._lcu.apply_rune_page(
+                    payload["name"], payload["primaryStyleId"], payload["subStyleId"], payload["selectedPerkIds"]))
+        return bool(self._lcu.apply_rune_page(
+            payload["name"], payload["primaryStyleId"], payload["subStyleId"], payload["selectedPerkIds"]))
 
     def _handle_champ_select(self, session: Optional[Dict[str, Any]]):
         """
         Reacciona a un cambio de la selección de campeones (llega por WebSocket o por polling):
-        al fijar campeón, inyecta sus runas e Item Sets una sola vez.
+        - Al fijarse los 10 campeones, dispara el veredicto/runas de IA en segundo plano aunque el
+          usuario esté en otra pestaña (Tier List, Builds...).
+        - Al fijar tu campeón (o cambiar de campeón/rol por trade), inyecta runas e Item Sets una vez.
         """
+        state_lock = getattr(self, "_apply_state_lock", None)
         if not session:
-            self._last_applied_champ_id = None
+            if state_lock is not None:
+                with state_lock:
+                    self._last_applied_key = None
+            else:
+                self._last_applied_key = None
             return
+
+        self._maybe_start_background_verdict(session)
+
         if not self._auto_runes_enabled:
             return
         status = self._lcu.get_my_champ_select_status(session)
         if not status or not status.get("is_locked_in"):
             return
         champ_id, champ_name = status.get("champion_id"), status.get("champion_name")
-        if not champ_id or not champ_name or champ_id == self._last_applied_champ_id:
+        role = status.get("role") or "all"
+        if not champ_id or not champ_name:
             return
+        apply_key = (champ_id, role)
+        if state_lock is not None:
+            with state_lock:
+                if apply_key == self._last_applied_key:
+                    return
+                self._last_applied_key = apply_key
+        else:
+            if apply_key == getattr(self, "_last_applied_key", None):
+                return
+            self._last_applied_key = apply_key
 
-        self._last_applied_champ_id = champ_id
-        log.info("Lock-in: %s (%s). Inyectando runas e Item Sets...", champ_name, status.get("role"))
+        log.info("Lock-in: %s (%s). Inyectando runas e Item Sets...", champ_name, role)
 
         def job():
+            ok = False
             try:
-                self._apply_build_for(champ_name, champ_id, status.get("role"))
+                ok = bool(self._apply_build_for(champ_name, champ_id, role))
             except Exception:
                 log.exception("Error inyectando la build de %s", champ_name)
-                self._last_applied_champ_id = None  # permitir reintentar en el siguiente evento
+            if not ok:
+                # Permitir reintentar en el siguiente evento si el cliente falló al aplicar las runas
+                if state_lock is not None:
+                    with state_lock:
+                        if self._last_applied_key == apply_key:
+                            self._last_applied_key = None
+                elif self._last_applied_key == apply_key:
+                    self._last_applied_key = None
 
         self._apply_executor.submit(job)
+
+    def _maybe_start_background_verdict(self, session: Dict[str, Any]) -> None:
+        """
+        Lanza el veredicto del draft (y las auto-runas de la IA) en segundo plano al cerrarse los
+        10 picks, sin esperar a que el usuario abra la pestaña de Scouting.
+        """
+        if not getattr(self, "_game_plan", None) or not self._game_plan.is_configured():
+            return
+        try:
+            draft = parse_final_draft(session, get_ddragon().champion_name)
+        except Exception:
+            return
+        if not draft.get("ready"):
+            return
+        session_id = session.get("gameId") or "-"
+        key = draft["draft_key"]
+        my_pick = self._my_draft_identity(draft)
+        bg_keys = getattr(self, "_verdict_bg_keys", None)
+        with self._verdict_lock:
+            same_session = session_id == self._verdict_session
+            traded = bool(same_session and self._verdict_auto_done and my_pick
+                          and getattr(self, "_verdict_auto_my_pick", None) not in (None, my_pick))
+            need_auto = (not same_session) or (not self._verdict_auto_done) or traded
+            if not need_auto or key in self._verdict_pending or key in self._verdict_ai:
+                return
+            if bg_keys is not None:
+                if key in bg_keys:
+                    return
+                bg_keys.add(key)
+
+        def run():
+            try:
+                self.get_draft_verdict(force_ai=False, session=session)
+            except Exception:
+                log.exception("Error calculando el veredicto en segundo plano")
+            finally:
+                if bg_keys is not None:
+                    with self._verdict_lock:
+                        bg_keys.discard(key)
+
+        threading.Thread(target=run, daemon=True, name="bg-verdict").start()
 
     # ------------------------------------------------------ estado cliente
 
@@ -727,16 +893,37 @@ class AppAPI:
             return None
 
     def apply_ai_runes(self) -> Dict[str, Any]:
-        """Aplica en el cliente la página de runas que propuso la IA en el veredicto del draft."""
+        """Aplica en el cliente la página de runas que propuso la IA en el veredicto del draft actual."""
         session = self._lcu.get_champ_select_session()
         if not session:
             return {"ok": False, "message": "Las runas solo se pueden cambiar durante la selección de campeones."}
-        verdict = getattr(self, "_last_verdict", None) or {}
+        session_id = session.get("gameId") or "-"
+        verdict_lock = getattr(self, "_verdict_lock", None)
+        if verdict_lock is not None:
+            with verdict_lock:
+                verdict = dict(getattr(self, "_last_verdict", None) or {})
+                verdict_session = getattr(self, "_verdict_session", None)
+        else:
+            verdict = dict(getattr(self, "_last_verdict", None) or {})
+            verdict_session = getattr(self, "_verdict_session", None)
+        if verdict_session is not None and verdict_session != session_id:
+            return {"ok": False, "message": "Espera al análisis de este draft antes de aplicar las runas de la IA."}
         runes = (verdict.get("ai") or {}).get("runes")
         if not runes:
             return {"ok": False, "message": "La IA todavía no propuso runas para este draft."}
-        p = runes["lcu_payload"]
-        ok = self._lcu.apply_rune_page(p["name"], p["primaryStyleId"], p["subStyleId"], p["selectedPerkIds"])
+        ok = self._apply_rune_page_locked(runes["lcu_payload"])
+        if ok and verdict_lock is not None:
+            draft_key = verdict.get("draft_key")
+            updated_runes = {**runes, "applied": True, "applied_mode": "manual"}
+            with verdict_lock:
+                if self._last_verdict and self._last_verdict.get("draft_key") == draft_key and self._last_verdict.get("ai"):
+                    self._last_verdict["ai"] = {**self._last_verdict["ai"], "runes": updated_runes}
+                if draft_key and (self._verdict_ai.get(draft_key) or {}).get("status") == "ok":
+                    self._verdict_ai[draft_key] = {**self._verdict_ai[draft_key], "runes": updated_runes}
+                memory = getattr(self, "_draft_memory", None) or {}
+                view = memory.get("verdict")
+                if view and view.get("draft_key") == draft_key and view.get("ai"):
+                    memory["verdict"] = {**view, "ai": {**view["ai"], "runes": updated_runes}}
         return {"ok": bool(ok), "message": "Runas de la IA aplicadas." if ok
                 else "No se pudieron aplicar las runas: ¿está abierto el cliente de LoL?"}
 
@@ -866,13 +1053,20 @@ class AppAPI:
                     self._pick_ai_errors.clear()
                 self._pick_ai_errors[key] = result
 
-    def get_draft_verdict(self, force_ai: bool = False) -> Dict[str, Any]:
+    @staticmethod
+    def _my_draft_identity(draft: Dict[str, Any]) -> Optional[tuple]:
+        me = next((p for p in draft.get("allies") or [] if p.get("is_me")), None)
+        if not me or not me.get("champion_id"):
+            return None
+        return (me["champion_id"], me.get("position") or "")
+
+    def get_draft_verdict(self, force_ai: bool = False, session: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Veredicto del draft cuando los 10 campeones están fijados: matchups línea por línea, composición
         y nota global (local, al instante) más la explicación de la IA, que se pide sola una vez por
-        selección de campeones (o con force_ai, el botón) y llega en segundo plano.
+        selección de campeones (o de nuevo si intercambias tu campeón/rol en FINALIZATION, o con force_ai).
         """
-        session = self._lcu.get_champ_select_session()
+        session = session if session is not None else self._lcu.get_champ_select_session()
         if not session:
             return self._saved_draft_view("verdict")
         try:
@@ -886,9 +1080,11 @@ class AppAPI:
 
         key = draft["draft_key"]
         session_id = session.get("gameId") or "-"
+        my_pick = self._my_draft_identity(draft)
         with self._verdict_lock:
             if session_id != self._verdict_session:
                 self._verdict_session, self._verdict_auto_done = session_id, False
+                self._verdict_auto_my_pick = None
                 self._verdict_local, self._verdict_ai = {}, {}
             verdict = self._verdict_local.get(key)
         if verdict is None:
@@ -908,11 +1104,17 @@ class AppAPI:
 
         configured = self._game_plan.is_configured()
         with self._verdict_lock:
-            auto = not self._verdict_auto_done
+            traded_my_pick = bool(
+                self._verdict_auto_done
+                and my_pick
+                and getattr(self, "_verdict_auto_my_pick", None) not in (None, my_pick)
+            )
+            auto = (not self._verdict_auto_done) or traded_my_pick
             if configured and (force_ai or auto) and key not in self._verdict_pending and (
                     force_ai or key not in self._verdict_ai):
                 if auto:
                     self._verdict_auto_done = True
+                    self._verdict_auto_my_pick = my_pick
                 self._verdict_pending.add(key)
                 threading.Thread(target=self._run_verdict_ai, args=(key, verdict, session_id), daemon=True,
                                  name="draft-ai").start()
@@ -985,10 +1187,12 @@ class AppAPI:
             result = {"status": "error", "message": "Error inesperado al analizar el draft."}
         # Con «Auto-runas» activado, la página de la IA reemplaza a la de Lolalytics (aún en la selección)
         runes = result.get("runes") if result.get("status") == "ok" else None
-        if runes and getattr(self, "_auto_runes_enabled", False) and session_id == self._verdict_session:
-            p = runes["lcu_payload"]
-            ok = self._lcu.apply_rune_page(p["name"], p["primaryStyleId"], p["subStyleId"], p["selectedPerkIds"])
-            result["runes"] = {**runes, "applied": bool(ok)}
+        with self._verdict_lock:
+            still_current = session_id == self._verdict_session
+        in_champ_select = getattr(self, "_phase", None) in (None, "ChampSelect")
+        if runes and getattr(self, "_auto_runes_enabled", False) and still_current and in_champ_select:
+            ok = self._apply_rune_page_locked(runes["lcu_payload"])
+            result["runes"] = {**runes, "applied": bool(ok), "applied_mode": "auto" if ok else None}
             log.info("Runas de la IA %s automáticamente", "aplicadas" if ok else "NO aplicadas")
         with self._verdict_lock:
             self._verdict_pending.discard(key)
@@ -1023,7 +1227,16 @@ class AppAPI:
     def set_ai_model(self, model_id: str) -> Dict[str, Any]:
         """Cambia el modelo de IA (y con él el proveedor) desde el panel «🧠 IA»."""
         try:
-            return self._game_plan.select_model(str(model_id or ""))
+            res = self._game_plan.select_model(str(model_id or ""))
+            if res.get("ok"):
+                # Al cambiar de modelo, permitir reintentar errores previos de picks y veredicto
+                with self._pick_lock:
+                    self._pick_ai_errors.clear()
+                with self._verdict_lock:
+                    for k, v in list(self._verdict_ai.items()):
+                        if (v or {}).get("status") != "ok":
+                            del self._verdict_ai[k]
+            return res
         except Exception:
             log.exception("Error cambiando el modelo de IA")
             return {**self.get_ai_status(), "ok": False, "message": "No se pudo cambiar el modelo."}
@@ -1144,8 +1357,10 @@ class AppAPI:
         Escucha el WebSocket del LCU (eventos push). Mientras el WebSocket no esté conectado
         (cliente cerrado, reinicio, websocket-client no instalado) se hace polling HTTP cada 3 s.
         """
+        stop_event = self._stop_event
+
         def watcher_loop():
-            while True:
+            while not stop_event.is_set():
                 try:
                     if self._lcu.session or self._lcu.connect():
                         if not self._ws_client:
@@ -1153,13 +1368,45 @@ class AppAPI:
                                 self._on_lcu_event, events=(EVENT_CHAMP_SELECT, EVENT_GAMEFLOW_PHASE))
                         if not self._ws_connected():
                             self._phase = None
-                            if self._auto_runes_enabled:
-                                self._handle_champ_select(self._lcu.get_champ_select_session())
+                            self._handle_champ_select(self._lcu.get_champ_select_session())
                 except Exception:
                     log.exception("Error en el vigilante del cliente LoL")
-                time.sleep(POLL_INTERVAL)
+                stop_event.wait(POLL_INTERVAL)
 
         threading.Thread(target=watcher_loop, daemon=True, name="lcu-watcher").start()
+
+    def shutdown(self) -> None:
+        """Detiene hilos, hooks y WebSocket y guarda en disco las cachés pendientes."""
+        if getattr(self, "_shutdown_done", False):
+            return
+        self._shutdown_done = True
+        stop_event = getattr(self, "_stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
+        hotkey_mgr = getattr(self, "_hotkey_mgr", None)
+        if hotkey_mgr is not None:
+            try:
+                hotkey_mgr.stop()
+            except Exception:
+                log.debug("Error deteniendo atajo global", exc_info=True)
+        ws_client = getattr(self, "_ws_client", None)
+        if ws_client is not None:
+            try:
+                ws_client.stop()
+            except Exception:
+                log.debug("Error deteniendo WebSocket del LCU", exc_info=True)
+        executor = getattr(self, "_apply_executor", None)
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        lolalytics = getattr(self, "_lolalytics", None)
+        if lolalytics is not None and hasattr(lolalytics, "flush"):
+            try:
+                lolalytics.flush()
+            except Exception:
+                log.debug("Error guardando caché de Lolalytics al cerrar", exc_info=True)
 
 
 def get_base_dir():
@@ -1170,6 +1417,14 @@ def get_base_dir():
 
 def main():
     log_path = setup_logging()
+    mutex, already_running = _acquire_single_instance_mutex()
+    if already_running:
+        log.info("LoL Companion ya está en ejecución; enfocando la ventana existente.")
+        hwnd = AppAPI._find_main_hwnd(own_process_only=False)
+        if hwnd:
+            AppAPI._force_foreground(hwnd)
+        return
+
     log.info("Iniciando LoL Companion (log: %s)", log_path)
     api = AppAPI()
     html_file = os.path.join(get_base_dir(), "gui", "index.html")
@@ -1184,7 +1439,15 @@ def main():
         background_color="#0b0e14"
     )
     api._window = window
-    webview.start(debug=False)
+    try:
+        window.events.closed += api.shutdown
+    except Exception:
+        pass
+    try:
+        webview.start(debug=False)
+    finally:
+        api.shutdown()
+        _release_single_instance_mutex(mutex)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ from cache import TTLCache
 from config import get_setting
 from ddragon import get_ddragon
 from lcu_connector import LCUConnector
-from lolalytics import LolalyticsClient
+from lolalytics import LolalyticsClient, slugify_champion
 from matchup_patches import flip
 from positions import SMITE_SPELL_ID, infer_team_positions
 from player_profile import (empty_profile, parse_lcu_match_history, parse_lcu_rank, parse_riot_match,
@@ -99,13 +99,12 @@ class ScoutService:
         return bool(self.riot_api and not self.riot_api.key_invalid)
 
     def riot_status(self, validate: bool = False) -> Dict[str, Any]:
-        """Estado de la key de Riot para la interfaz: configurada, válida y plataforma."""
+        """Estado de la key de Riot para la interfaz: configurada, válida (True/False/None) y plataforma."""
         if not self.riot_api:
             return {"configured": False, "valid": False, "platform": None}
         self._ensure_platform()
-        if validate:
-            self.riot_api.validate()
-        return {"configured": True, "valid": not self.riot_api.key_invalid, "platform": self.riot_api.platform}
+        valid = self.riot_api.validate() if validate else (not self.riot_api.key_invalid)
+        return {"configured": True, "valid": valid, "platform": self.riot_api.platform}
 
     def _riot_my_puuid(self, me_info: Optional[Dict[str, Any]]) -> Optional[str]:
         """
@@ -158,6 +157,26 @@ class ScoutService:
         except (requests.RequestException, ValueError):
             return None
 
+    def _resolve_lcu_puuid(self, riot_id: Optional[str]) -> Optional[str]:
+        if not riot_id or "#" not in riot_id:
+            return None
+        game_name, _, tag = riot_id.partition("#")
+        if not game_name or not tag:
+            return None
+        res = self.lcu.request("GET", f"/lol-summoner/v1/alias/lookup?gameName={urllib.parse.quote(game_name)}"
+                                      f"&tagLine={urllib.parse.quote(tag)}")
+        return res["puuid"] if isinstance(res, dict) and res.get("puuid") else None
+
+    def _resolve_riot_puuid(self, riot_id: Optional[str]) -> Optional[str]:
+        if not riot_id or "#" not in riot_id or not self._riot_ok():
+            return None
+        game_name, _, tag = riot_id.partition("#")
+        if not game_name or not tag:
+            return None
+        self._ensure_platform()
+        acc = self.riot_api.get_account_by_riot_id(game_name, tag)
+        return acc["puuid"] if isinstance(acc, dict) and acc.get("puuid") else None
+
     def resolve_summoner_puuid(self, name_or_riot_id: str) -> Optional[str]:
         """
         PUUID de un jugador a partir de su Riot ID (GameName#TAG): con la Riot API si hay key y,
@@ -166,57 +185,61 @@ class ScoutService:
         """
         if not name_or_riot_id or "#" not in name_or_riot_id:
             return None
-        game_name, _, tag = name_or_riot_id.partition("#")
-        if not game_name or not tag:
-            return None
-
-        # Con key de Riot, account-v1 es la vía más rápida y fiable
-        if tag and self._riot_ok():
-            self._ensure_platform()
-            acc = self.riot_api.get_account_by_riot_id(game_name, tag)
-            if acc and acc.get("puuid"):
-                return acc["puuid"]
-
-        res = self.lcu.request("GET", f"/lol-summoner/v1/alias/lookup?gameName={urllib.parse.quote(game_name)}"
-                                      f"&tagLine={urllib.parse.quote(tag)}")
-        if isinstance(res, dict) and res.get("puuid"):
-            return res["puuid"]
-        return None
+        riot_puuid = self._resolve_riot_puuid(name_or_riot_id)
+        if riot_puuid:
+            return riot_puuid
+        return self._resolve_lcu_puuid(name_or_riot_id)
 
     # --------------------------------------------------------- perfil jugador
 
-    def scout_puuid(self, puuid: str, summoner_name: Optional[str] = None, assigned_position: str = "") -> Dict[str, Any]:
-        """Analiza a un jugador por su PUUID con el LCU local, completando con la Riot API si hace falta."""
-        cached = self._profile_cache.get(puuid)
+    def scout_puuid(self, puuid: str, summoner_name: Optional[str] = None, assigned_position: str = "",
+                    puuid_source: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Analiza a un jugador por su PUUID con el LCU local, completando con la Riot API si hace falta.
+        Respeta el ámbito del PUUID (Riot API encripta PUUIDs por aplicación y son distintos a los del LCU).
+        """
+        cache_key = f"{puuid_source or 'any'}:{puuid}"
+        cached = self._profile_cache.get(cache_key)
         if cached is not None:
             return {**cached, "assigned_position": assigned_position or cached.get("assigned_position", ""),
                     "name": summoner_name or cached["name"]}
 
-        if not summoner_name:
-            info = self.lcu.request("GET", f"/lol-summoner/v1/summoners/by-puuid/{puuid}") or {}
+        # Determinar el PUUID válido para cada API sin enviar un PUUID de Riot al LCU (ni viceversa)
+        lcu_puuid = self._resolve_lcu_puuid(summoner_name) if puuid_source == "riot" else puuid
+        riot_puuid: Optional[str] = puuid if puuid_source != "lcu" else None
+
+        if not summoner_name and lcu_puuid:
+            info = self.lcu.request("GET", f"/lol-summoner/v1/summoners/by-puuid/{lcu_puuid}") or {}
             game_name = info.get("gameName") or info.get("displayName")
             if game_name:
                 summoner_name = f"{game_name}#{info['tagLine']}" if info.get("tagLine") else game_name
 
-        rank = parse_lcu_rank(self.lcu.request("GET", f"/lol-ranked/v1/ranked-stats/{puuid}"))
-        recent_games = parse_lcu_match_history(
-            self.lcu.request("GET", f"/lol-match-history/v1/products/lol/{puuid}/matches"),
-            self.lcu.get_champion_name)
+        if lcu_puuid:
+            rank = parse_lcu_rank(self.lcu.request("GET", f"/lol-ranked/v1/ranked-stats/{lcu_puuid}"))
+            recent_games = parse_lcu_match_history(
+                self.lcu.request("GET", f"/lol-match-history/v1/products/lol/{lcu_puuid}/matches"),
+                self.lcu.get_champion_name)
+        else:
+            rank = parse_lcu_rank(None)
+            recent_games = []
 
         if self._riot_ok() and (rank["tier"] == "UNRANKED" or not recent_games):
-            self._ensure_platform()
-            if rank["tier"] == "UNRANKED":
-                rank = parse_riot_rank(self.riot_api.get_league_entries_by_puuid(puuid))
-            if not recent_games:
-                for match_id in self.riot_api.get_recent_matches(puuid, count=RIOT_MATCHES_PER_PLAYER) or []:
-                    game = parse_riot_match(self.riot_api.get_match_details(match_id), puuid)
-                    if game:
-                        recent_games.append(game)
+            if riot_puuid is None and summoner_name:
+                riot_puuid = self._resolve_riot_puuid(summoner_name)
+            if riot_puuid:
+                self._ensure_platform()
+                if rank["tier"] == "UNRANKED":
+                    rank = parse_riot_rank(self.riot_api.get_league_entries_by_puuid(riot_puuid))
+                if not recent_games:
+                    for match_id in self.riot_api.get_recent_matches(riot_puuid, count=RIOT_MATCHES_PER_PLAYER) or []:
+                        game = parse_riot_match(self.riot_api.get_match_details(match_id), riot_puuid)
+                        if game:
+                            recent_games.append(game)
 
         profile = {**empty_profile(summoner_name or "Aliado", assigned_position, puuid),
                    "rank": rank, **summarize_recent_games(recent_games),
                    "has_data": rank["tier"] != "UNRANKED" or bool(recent_games)}
-        self._profile_cache.set(puuid, profile)
+        self._profile_cache.set(cache_key, profile)
         return dict(profile)
 
     def _scout_entry(self, entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -224,9 +247,24 @@ class ScoutService:
         name = entry.get("name") or ""
         fallback_name = f"{entry['champion_name']} (Bot)" if entry.get("is_bot") else (name or "Jugador sin nombre")
         try:
-            puuid = "" if entry.get("is_bot") else (entry.get("puuid") or self.resolve_summoner_puuid(name))
-            profile = (self.scout_puuid(puuid, summoner_name=name or None, assigned_position=entry["position"])
-                       if puuid else empty_profile(fallback_name, entry["position"]))
+            puuid = ""
+            puuid_source = entry.get("puuid_source")
+            if not entry.get("is_bot"):
+                puuid = entry.get("puuid") or ""
+                if not puuid and name:
+                    # Preferimos LCU (gratis y local) o Riot si hay key, etiquetando siempre su origen
+                    lcu_id = self._resolve_lcu_puuid(name)
+                    if lcu_id:
+                        puuid, puuid_source = lcu_id, "lcu"
+                    else:
+                        riot_id = self._resolve_riot_puuid(name)
+                        if riot_id:
+                            puuid, puuid_source = riot_id, "riot"
+            if puuid:
+                kwargs = {"puuid_source": puuid_source} if puuid_source else {}
+                profile = self.scout_puuid(puuid, summoner_name=name or None, assigned_position=entry["position"], **kwargs)
+            else:
+                profile = empty_profile(fallback_name, entry["position"])
         except Exception:
             log.exception("Error analizando a %s", name or entry.get("puuid"))
             profile = empty_profile(fallback_name, entry["position"])
@@ -264,7 +302,12 @@ class ScoutService:
         try:
             res_name = self._live_session.get(f"{LIVE_CLIENT_URL}/activeplayername", timeout=0.5)
             if res_name.status_code == 200:
-                my_name = res_name.text.replace('"', '').strip()
+                try:
+                    # json() decodifica correctamente escapes Unicode (\u00e1, etc.) en Riot IDs con tildes
+                    parsed_name = res_name.json()
+                    my_name = parsed_name.strip() if isinstance(parsed_name, str) else str(parsed_name).strip()
+                except ValueError:
+                    my_name = res_name.text.strip().strip('"').strip()
         except requests.RequestException:
             pass
 
@@ -275,9 +318,15 @@ class ScoutService:
                 return f"{p['riotIdGameName']}#{p['riotIdTagLine']}"
             return p.get("summonerName") or ""
 
+        def is_me_exact(p: Dict[str, Any]) -> bool:
+            return bool(my_name) and my_name in (display_name(p) or None, p.get("summonerName") or None)
+
+        has_exact_me = any(is_me_exact(p) for p in raw_players)
+
         def is_me(p: Dict[str, Any]) -> bool:
-            return bool(my_name) and my_name in (display_name(p) or None, p.get("summonerName") or None,
-                                                 p.get("riotIdGameName") or None)
+            if has_exact_me:
+                return is_me_exact(p)
+            return bool(my_name) and my_name == (p.get("riotIdGameName") or None)
 
         my_team = next((p.get("team") for p in raw_players if is_me(p)), "ORDER")
         dd = get_ddragon()
@@ -290,6 +339,7 @@ class ScoutService:
             entries.append({
                 "name": display_name(p),
                 "puuid": my_puuid if (me and my_puuid) else "",
+                "puuid_source": "lcu" if (me and my_puuid) else None,
                 "position": normalize_lane(p.get("position")) or "",
                 "champion_name": dd.champion_name(champ_id) or p.get("championName", ""),
                 "champion_id": champ_id,
@@ -310,6 +360,11 @@ class ScoutService:
             return [], None
         game_data = gameflow.get("gameData", {})
         game_id = game_data.get("gameId")
+        self._last_game_mode = str(
+            (game_data.get("queue") or {}).get("gameMode")
+            or (game_data.get("map") or {}).get("gameMode")
+            or ""
+        ).upper()
         team_one, team_two = game_data.get("teamOne", []), game_data.get("teamTwo", [])
 
         entries = []
@@ -324,6 +379,7 @@ class ScoutService:
                     entries.append({
                         "name": name,
                         "puuid": p.get("puuid") or "",
+                        "puuid_source": "lcu" if p.get("puuid") else None,
                         "position": normalize_lane(p.get("selectedPosition")) or "",
                         "champion_name": self.lcu.get_champion_name(champ_id) or f"Champ {champ_id}",
                         "champion_id": champ_id,
@@ -333,16 +389,20 @@ class ScoutService:
             return entries, game_id
 
         dd = get_ddragon()
-        for idx, sel in enumerate(game_data.get("playerChampionSelections", [])):
+        selections = game_data.get("playerChampionSelections", [])
+        my_idx = next((i for i, sel in enumerate(selections) if my_puuid and sel.get("puuid") == my_puuid), 0)
+        my_side_second = my_idx >= 5
+        for idx, sel in enumerate(selections):
             cid = sel.get("championId", 0)
             entries.append({
                 "name": sel.get("summonerInternalName") or f"Invocador {idx + 1}",
                 "puuid": sel.get("puuid") or "",
+                "puuid_source": "lcu" if sel.get("puuid") else None,
                 "position": normalize_lane(sel.get("selectedPosition")) or "",
                 "champion_name": self.lcu.get_champion_name(cid) or f"Champ {cid}",
                 "champion_id": cid,
                 "is_me": bool(my_puuid) and sel.get("puuid") == my_puuid,
-                "is_ally": idx < 5,
+                "is_ally": (idx >= 5) if my_side_second else (idx < 5),
                 "spells": spell_names(sel, dd),
             })
         return entries, game_id
@@ -358,6 +418,7 @@ class ScoutService:
         spec = self.riot_api.get_active_game_by_puuid(my_puuid)
         if not spec or "participants" not in spec:
             return [], None
+        self._last_game_mode = str(spec.get("gameMode") or "").upper()
         parts = spec["participants"]
         me = next((p for p in parts if p.get("puuid") == my_puuid), None)
         my_team_id = me.get("teamId", 100) if me else 100
@@ -368,6 +429,7 @@ class ScoutService:
             entries.append({
                 "name": p.get("riotId") or p.get("summonerName") or "Invocador",
                 "puuid": p.get("puuid") or "",
+                "puuid_source": "riot",
                 "position": "",
                 "champion_name": self.lcu.get_champion_name(cid) or f"Champ {cid}",
                 "champion_id": cid,
@@ -383,21 +445,26 @@ class ScoutService:
     def _fill_positions(self, entries: List[Dict[str, Any]], lcu_puuid: Optional[str]):
         """
         La Spectator API no trae posiciones: se toman del juego (puerto 2999) o del cliente,
-        emparejando por campeón (no se repite dentro de una partida normal).
+        emparejando por (bando, campeón) para soportar mirror matchups (con respaldo por campeón).
         """
         if not entries or all(e["position"] for e in entries):
             return
+        by_team_champ: Dict[Tuple[bool, int], str] = {}
         by_champ: Dict[int, str] = {}
-        for e in self._roster_from_live_client(lcu_puuid):
-            if e.get("champion_id") and e["position"]:
-                by_champ[e["champion_id"]] = e["position"]
+        for source in (self._roster_from_live_client(lcu_puuid),):
+            for e in source:
+                if e.get("champion_id") and e["position"]:
+                    by_team_champ[(bool(e.get("is_ally")), e["champion_id"])] = e["position"]
+                    by_champ[e["champion_id"]] = e["position"]
         if not by_champ:
             gameflow_entries, _ = self._roster_from_gameflow(lcu_puuid)
             for e in gameflow_entries:
                 if e.get("champion_id") and e["position"]:
+                    by_team_champ[(bool(e.get("is_ally")), e["champion_id"])] = e["position"]
                     by_champ[e["champion_id"]] = e["position"]
         for e in entries:
-            e["position"] = e["position"] or by_champ.get(e["champion_id"], "")
+            pos = by_team_champ.get((bool(e.get("is_ally")), e["champion_id"])) or by_champ.get(e["champion_id"], "")
+            e["position"] = e["position"] or pos
 
     def _resolve_in_game_roster(self, me_info: Optional[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Optional[int]]:
         """
@@ -406,6 +473,7 @@ class ScoutService:
         si no, el juego (puerto 2999) y luego el cliente (gameflow).
         """
         lcu_puuid = me_info.get("puuid") if me_info else None
+        self._last_game_mode = ""
         entries, game_id = [], None
         if self._riot_ok():
             entries, game_id = self._roster_from_spectator(self._riot_my_puuid(me_info))
@@ -415,10 +483,17 @@ class ScoutService:
             entries = self._roster_from_live_client(lcu_puuid)
             if entries:
                 gameflow = self.lcu.request("GET", "/lol-gameflow/v1/session") or {}
-                game_id = (gameflow.get("gameData") or {}).get("gameId") or 999999
+                gdata = gameflow.get("gameData") or {}
+                game_id = gdata.get("gameId") or 999999
+                self._last_game_mode = str(
+                    (gdata.get("queue") or {}).get("gameMode")
+                    or (gdata.get("map") or {}).get("gameMode")
+                    or ""
+                ).upper()
         if not entries:
             entries, game_id = self._roster_from_gameflow(lcu_puuid)
-        self._infer_missing_positions(entries, "position")
+        if self._last_game_mode not in ("ARAM", "CHERRY"):
+            self._infer_missing_positions(entries, "position")
         return entries, game_id
 
     def _lane_pickrate(self, champion: str, lane: str) -> float:
@@ -443,31 +518,46 @@ class ScoutService:
     def _refresh_positions(self, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """
         Con la partida ya analizada, vuelve a leer las posiciones reales del juego (puerto 2999).
-        Si alguna deducida resulta distinta, corrige y rehace el resultado (matchup de línea incluido).
+        - Si alguna deducida resulta distinta, corrige y rehace el resultado (matchup de línea incluido).
+        - Si las posiciones reales confirman las que se habían deducido, limpia position_inferred=False
+          para que la estrategia automática no quede esperando 90 s sin motivo.
         """
-        real = {e["champion_id"]: e["position"] for e in self._roster_from_live_client(None)
-                if e.get("champion_id") and e.get("position")}
-        if not real:
+        live_entries = self._roster_from_live_client(None)
+        real_by_team: Dict[Tuple[bool, int], str] = {}
+        real_by_champ: Dict[int, str] = {}
+        for e in live_entries:
+            if e.get("champion_id") and e.get("position"):
+                real_by_team[(bool(e.get("is_ally")), e["champion_id"])] = e["position"]
+                real_by_champ[e["champion_id"]] = e["position"]
+        if not real_by_champ:
             return None
         changed = False
+        confirmed = False
         teams = [[dict(p) for p in data.get("allies") or []], [dict(p) for p in data.get("enemies") or []]]
-        for team in teams:
+        for is_ally, team in ((True, teams[0]), (False, teams[1])):
+            team_changed = False
             for p in team:
-                actual = real.get(p.get("champion_id"))
+                cid = p.get("champion_id")
+                actual = real_by_team.get((is_ally, cid)) or real_by_champ.get(cid)
                 if actual and (p.get("position_inferred") or p.get("assigned_position") != actual):
                     if p.get("assigned_position") != actual:
                         changed = True
+                        team_changed = True
+                    if p.get("position_inferred"):
+                        confirmed = True
                     p["assigned_position"], p["position_inferred"] = actual, False
-            if changed:
+            if team_changed:
                 # Las que siguen sin confirmar se vuelven a deducir con las nuevas posiciones fijas
                 for p in team:
                     if p.get("position_inferred"):
                         p["assigned_position"] = ""
                 infer_team_positions(team, self._lane_pickrate, key="assigned_position")
-        if not changed:
+        if not changed and not confirmed:
             return None
         log.info("Posiciones reales recibidas del juego: %s",
                  {p.get("champion_name"): p.get("assigned_position") for p in teams[1]})
+        if not changed:
+            return {**data, "allies": teams[0], "enemies": teams[1]}
         return self._build_in_game_result(teams[0], teams[1])
 
     # ------------------------------------------------------------- principal
@@ -526,9 +616,11 @@ class ScoutService:
                 except Exception as e:
                     log.warning("No se pudo obtener el matchup de línea: %s", e)
 
+        game_mode = getattr(self, "_last_game_mode", "") or ""
         return {
             "status": "in_game",
             "phase_name": "En Partida / Pantalla de Carga",
+            "game_mode": game_mode,
             "allies": allies,
             "enemies": enemies,
             "direct_matchup": direct_matchup,
@@ -549,7 +641,7 @@ class ScoutService:
         out = []
         for name, data in best:
             mine = flip(data)
-            slug = data.get("slug") or "".join(ch for ch in name.lower() if ch.isalnum())
+            slug = data.get("slug") or slugify_champion(name)
             out.append({"name": name, "avatar_url": f"https://cdn5.lolalytics.com/champx46/{slug}.webp",
                         "winrate": round(mine["winrate"], 1), "patches": mine["patches"]})
         return out
@@ -580,9 +672,9 @@ class ScoutService:
                 anonymous.append((idx, profile))
             else:
                 # Sin nombre: scout_puuid lo obtiene del LCU a partir del PUUID
-                entries.append({"name": "", "puuid": puuid, "position": role, "champion_name": champ_name,
-                                "champion_id": champ_id, "is_me": is_me, "is_ally": True,
-                                "champion_locked": locked, "spells": spells})
+                entries.append({"name": "", "puuid": puuid, "puuid_source": "lcu", "position": role,
+                                "champion_name": champ_name, "champion_id": champ_id, "is_me": is_me,
+                                "is_ally": True, "champion_locked": locked, "spells": spells})
 
         allies, _ = self._scout_roster(entries)
         for idx, profile in anonymous:

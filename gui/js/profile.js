@@ -38,6 +38,8 @@ function loadUserProfile() {
         if (!data || data.status !== 'connected') {
             if (emptyState) emptyState.style.display = 'block';
             if (mainContent) mainContent.style.display = 'none';
+            const note = document.getElementById('profileCacheNote');
+            if (note) note.style.display = 'none';
             if (sumNameEl) sumNameEl.innerText = 'Cliente no conectado';
             return;
         }
@@ -112,7 +114,7 @@ function renderProfileData(data) {
                 return `
                     <div class="most-played-item" style="cursor: pointer;" data-action="open-build" data-champ="${escapeHtml(c.champion_name)}">
                         <div class="most-played-left">
-                            <img class="most-played-avatar" src="https://cdn5.lolalytics.com/champx46/${c.champion_slug}.webp" onerror="this.style.display='none'">
+                            <img class="most-played-avatar" src="https://cdn5.lolalytics.com/champx46/${escapeHtml(c.champion_slug)}.webp" onerror="this.style.display='none'">
                             <div>
                                 <div class="most-played-name">${escapeHtml(c.champion_name)}</div>
                                 <div class="most-played-cs">CS ${c.avg_cs} • ${c.games} ${c.games === 1 ? 'partida' : 'partidas'}</div>
@@ -140,7 +142,7 @@ function renderProfileData(data) {
             recentChampsHtml = sum.recent_champions.map(rc => `
                 <div class="summary-champ-row">
                     <div class="summary-champ-left">
-                        <img src="https://cdn5.lolalytics.com/champx46/${rc.champion_slug}.webp" onerror="this.style.display='none'">
+                        <img src="https://cdn5.lolalytics.com/champx46/${escapeHtml(rc.champion_slug)}.webp" onerror="this.style.display='none'">
                         <strong style="color: #fff; font-size: 11px;">${escapeHtml(rc.champion_name)}</strong>
                     </div>
                     <div style="font-size: 11px;">
@@ -155,6 +157,8 @@ function renderProfileData(data) {
         }
 
         const roles = sum.role_distribution || { top: 0, jungle: 0, mid: 0, adc: 0, support: 0 };
+        const roleBarH = (pct) => (pct > 0 ? Math.max(pct, 6) : 0);
+        const sumKpText = sum.kill_participation != null ? `${sum.kill_participation}%` : '--';
 
         summaryContainer.innerHTML = `
             <!-- Donut Winrate -->
@@ -176,7 +180,7 @@ function renderProfileData(data) {
             <div class="summary-kda-col">
                 <div class="summary-kda-numbers">${sum.avg_kills} / <span style="color: #f43f5e;">${sum.avg_deaths}</span> / ${sum.avg_assists}</div>
                 <div class="summary-kda-ratio" style="color: ${kdaColor};">${sum.kda_ratio}:1 KDA</div>
-                <div class="summary-pkill">P/Kill ${sum.kill_participation}%</div>
+                <div class="summary-pkill">P/Kill ${sumKpText}</div>
             </div>
 
             <!-- Top 3 Campeones Recientes -->
@@ -191,31 +195,31 @@ function renderProfileData(data) {
                 <div class="role-bars-container">
                     <div class="role-bar-item">
                         <div class="role-bar-track" title="Top: ${roles.top}%">
-                            <div class="role-bar-fill" style="height: ${Math.max(roles.top, 5)}%;"></div>
+                            <div class="role-bar-fill" style="height: ${roleBarH(roles.top)}%;"></div>
                         </div>
                         <span class="role-bar-label">TOP</span>
                     </div>
                     <div class="role-bar-item">
                         <div class="role-bar-track" title="Jungle: ${roles.jungle}%">
-                            <div class="role-bar-fill" style="height: ${Math.max(roles.jungle, 5)}%;"></div>
+                            <div class="role-bar-fill" style="height: ${roleBarH(roles.jungle)}%;"></div>
                         </div>
                         <span class="role-bar-label">JUG</span>
                     </div>
                     <div class="role-bar-item">
                         <div class="role-bar-track" title="Mid: ${roles.mid}%">
-                            <div class="role-bar-fill" style="height: ${Math.max(roles.mid, 5)}%;"></div>
+                            <div class="role-bar-fill" style="height: ${roleBarH(roles.mid)}%;"></div>
                         </div>
                         <span class="role-bar-label">MID</span>
                     </div>
                     <div class="role-bar-item">
                         <div class="role-bar-track" title="ADC: ${roles.adc}%">
-                            <div class="role-bar-fill" style="height: ${Math.max(roles.adc, 5)}%;"></div>
+                            <div class="role-bar-fill" style="height: ${roleBarH(roles.adc)}%;"></div>
                         </div>
                         <span class="role-bar-label">ADC</span>
                     </div>
                     <div class="role-bar-item">
                         <div class="role-bar-track" title="Support: ${roles.support}%">
-                            <div class="role-bar-fill" style="height: ${Math.max(roles.support, 5)}%;"></div>
+                            <div class="role-bar-fill" style="height: ${roleBarH(roles.support)}%;"></div>
                         </div>
                         <span class="role-bar-label">SUP</span>
                     </div>
@@ -249,16 +253,21 @@ function renderMatchesList(matches, ddragonVer) {
         return;
     }
 
+    const safeVer = escapeHtml(ddragonVer);
     listContainer.innerHTML = filtered.map(m => {
+        const isRemake = Boolean(m.is_remake);
         const isWin = m.win;
-        const resultClass = isWin ? 'win' : 'defeat';
-        const resultText = isWin ? 'Victoria' : 'Derrota';
+        const resultClass = isRemake ? 'remake' : (isWin ? 'win' : 'defeat');
+        const resultText = isRemake ? 'Remake' : (isWin ? 'Victoria' : 'Derrota');
         const kdaColor = m.kda_ratio >= 3.0 ? '#22c55e' : (m.kda_ratio >= 2.0 ? '#38bdf8' : '#94a3b8');
+        const kpText = m.kill_participation != null ? `${m.kill_participation}%` : '--';
 
-        // Renderizar slots de objetos
-        const itemsHtml = (m.items || []).map(itId => {
+        // Renderizar slots de objetos con nombres reales de Data Dragon
+        const itemNames = m.item_names || [];
+        const itemsHtml = (m.items || []).map((itId, idx) => {
             if (itId && itId > 0) {
-                return `<div class="match-item-slot" title="Objeto ${itId}"><img src="https://ddragon.leagueoflegends.com/cdn/${ddragonVer}/img/item/${itId}.png" onerror="this.style.display='none'"></div>`;
+                const label = itemNames[idx] || `Objeto ${itId}`;
+                return `<div class="match-item-slot" title="${escapeHtml(label)}"><img src="https://ddragon.leagueoflegends.com/cdn/${safeVer}/img/item/${itId}.png" onerror="this.style.display='none'"></div>`;
             }
             return `<div class="match-item-slot"></div>`;
         }).join('');
@@ -266,10 +275,11 @@ function renderMatchesList(matches, ddragonVer) {
         // Renderizar 10 jugadores (5 aliados, 5 rivales)
         const renderMiniPlayer = (p) => {
             const isMeClass = p.is_me ? 'is-me' : '';
+            const shortName = String(p.name || '').split('#')[0].slice(0, 8);
             return `
                 <div class="match-mini-player ${isMeClass}" title="${escapeHtml(p.name)} (${escapeHtml(p.champion_name)})">
-                    <img src="https://cdn5.lolalytics.com/champx46/${p.champion_slug}.webp" onerror="this.style.display='none'">
-                    <span>${escapeHtml(p.name.split('#')[0].slice(0, 8))}</span>
+                    <img src="https://cdn5.lolalytics.com/champx46/${escapeHtml(p.champion_slug)}.webp" onerror="this.style.display='none'">
+                    <span>${escapeHtml(shortName)}</span>
                 </div>
             `;
         };
@@ -282,20 +292,20 @@ function renderMatchesList(matches, ddragonVer) {
                 <!-- Info Cola y Tiempo -->
                 <div class="match-info-col">
                     <span class="match-queue-name">${escapeHtml(m.queue_name)}</span>
-                    <span class="match-time-ago">${m.time_ago}</span>
+                    <span class="match-time-ago">${escapeHtml(m.time_ago)}</span>
                     <span class="match-result-text">${resultText}</span>
-                    <span class="match-duration">${m.duration_str}</span>
+                    <span class="match-duration">${escapeHtml(m.duration_str)}</span>
                 </div>
 
                 <!-- Campeón, Nivel y Hechizos -->
                 <div class="match-champ-col">
                     <div class="match-avatar-wrapper" style="cursor: pointer;" data-action="open-build" data-champ="${escapeHtml(m.champion_name)}">
-                        <img class="match-avatar-img" src="https://cdn5.lolalytics.com/champx46/${m.champion_slug}.webp" onerror="this.style.display='none'">
+                        <img class="match-avatar-img" src="https://cdn5.lolalytics.com/champx46/${escapeHtml(m.champion_slug)}.webp" onerror="this.style.display='none'">
                         <div class="match-level-badge">${m.champ_level}</div>
                     </div>
                     <div class="match-spells-col">
-                        <img class="match-spell-icon" src="https://ddragon.leagueoflegends.com/cdn/${ddragonVer}/img/spell/${m.spell1_name}.png" onerror="this.style.display='none'">
-                        <img class="match-spell-icon" src="https://ddragon.leagueoflegends.com/cdn/${ddragonVer}/img/spell/${m.spell2_name}.png" onerror="this.style.display='none'">
+                        <img class="match-spell-icon" src="https://ddragon.leagueoflegends.com/cdn/${safeVer}/img/spell/${escapeHtml(m.spell1_name)}.png" onerror="this.style.display='none'">
+                        <img class="match-spell-icon" src="https://ddragon.leagueoflegends.com/cdn/${safeVer}/img/spell/${escapeHtml(m.spell2_name)}.png" onerror="this.style.display='none'">
                     </div>
                     <div style="font-size: 12px; font-weight: 700; color: #f1f5f9;">${escapeHtml(m.champion_name)}</div>
                 </div>
@@ -305,7 +315,7 @@ function renderMatchesList(matches, ddragonVer) {
                     <div class="match-kda-text">${m.kills} / <span style="color: #f43f5e;">${m.deaths}</span> / ${m.assists}</div>
                     <div class="match-kda-ratio" style="color: ${kdaColor};">${m.kda_ratio}:1 KDA</div>
                     <div class="match-cs-text">CS ${m.cs} (${m.cs_per_min})</div>
-                    <div class="match-pkill-text">P/Kill ${m.kill_participation}%</div>
+                    <div class="match-pkill-text">P/Kill ${kpText}</div>
                 </div>
 
                 <!-- Objetos Finales -->

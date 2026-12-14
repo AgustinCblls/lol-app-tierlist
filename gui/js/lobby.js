@@ -1,8 +1,28 @@
 // 3. Comprobar conexion con el LoL local
+let statusCheckInFlight = false;
+
+function updateScoutLiveBadge(phase) {
+    const badge = document.getElementById('scoutLiveBadge');
+    if (!badge) return;
+    badge.classList.remove('draft', 'live');
+    if (phase === 'champ_select') {
+        badge.classList.add('draft');
+        badge.textContent = 'DRAFT';
+    } else if (phase === 'in_game') {
+        badge.classList.add('live');
+        badge.textContent = 'EN VIVO';
+    } else {
+        badge.textContent = '';
+    }
+}
+
 function checkLoLStatus() {
-    if (!window.pywebview || !window.pywebview.api) return;
+    if (!window.pywebview || !window.pywebview.api || statusCheckInFlight) return;
+    statusCheckInFlight = true;
 
     window.pywebview.api.get_client_status().then(status => {
+        statusCheckInFlight = false;
+        if (!status) return;
         const dot = document.getElementById('clientStatusDot');
         const text = document.getElementById('clientStatusText');
 
@@ -17,8 +37,10 @@ function checkLoLStatus() {
         // Actualizar scouting si cambió de fase (ej. entró a selección o a partida). En selección de
         // campeones también cada 2 ciclos (~6 s): los picks rivales y tu lock-in llegan sobre la marcha
         const currentPhase = status.in_game ? 'in_game' : (status.in_champ_select ? 'champ_select' : 'idle');
+        updateScoutLiveBadge(currentPhase);
         const scoutTabActive = document.getElementById('scout-tab').classList.contains('active');
         champSelectTicks = currentPhase === 'champ_select' ? champSelectTicks + 1 : 0;
+        if (currentPhase !== 'in_game') inGameTicks = 0;
         // Build en vivo: cada ~9 s durante la partida, con la pestaña de Scouting abierta
         if (currentPhase === 'in_game') {
             if (scoutTabActive && liveBuildTicks++ % 3 === 0) loadLiveBuild();
@@ -39,10 +61,14 @@ function checkLoLStatus() {
             loadDraftVerdict(false);
             if (champSelectTicks % 2 === 0) refreshLobby();
         }
+    }).catch(() => {
+        statusCheckInFlight = false;
     });
 }
 
 // 4. Refrescar Scouting de Partida (Champ Select o Pantalla de Carga / In-Game)
+let lobbyRequestId = 0;
+
 function refreshLobby(force = false) {
     const alertBox = document.getElementById('scoutPhaseAlert');
     const emptyState = document.getElementById('scoutEmptyState');
@@ -57,10 +83,14 @@ function refreshLobby(force = false) {
 
     if (!window.pywebview || !window.pywebview.api) return;
 
+    const reqId = ++lobbyRequestId;
     window.pywebview.api.get_lobby_scout(force).then(data => {
+        if (reqId !== lobbyRequestId) return;
+
         if (!data || data.status === 'idle' || data.status === 'disconnected') {
             emptyState.style.display = 'block';
             activeContent.style.display = 'none';
+            activeContent.classList.remove('phase-in-game');
             alertBox.style.display = 'none';
             if (balanceContainer) balanceContainer.style.display = 'none';
             if (matchupBanner) matchupBanner.style.display = 'none';
@@ -69,13 +99,16 @@ function refreshLobby(force = false) {
             hideGamePlan();
             hidePickAdvice();
             hideDraftVerdict();
+            hideLiveBuild();
             return;
         }
 
         emptyState.style.display = 'none';
-        activeContent.style.display = 'block';
+        const inGameLayout = data.status === 'in_game' || data.status === 'last_game';
+        activeContent.classList.toggle('phase-in-game', inGameLayout);
+        activeContent.style.display = inGameLayout ? 'flex' : 'block';
 
-        // Estrategia de Claude: el backend decide si ya hay datos suficientes y cachea por composición
+        // Estrategia de IA: el backend decide si ya hay datos suficientes y cachea por composición
         loadGamePlan(false);
         // En la carga, en partida y al terminar se siguen viendo los del draft de esta partida (guardados)
         loadPickAdvice(false);
@@ -94,10 +127,12 @@ function refreshLobby(force = false) {
         // Renderizar banner de matchup directo si existe
         if (data.direct_matchup && matchupBanner) {
             const m = data.direct_matchup;
-            const diffClass = `diff-${m.diff_level}`;
+            const diffLevel = String(m.diff_level || 'even').replace(/[^a-z0-9_-]/gi, '');
+            const diffClass = `diff-${diffLevel}`;
             const wrColor = m.winrate >= 50 ? '#22c55e' : '#ef4444';
-            const mySlug = m.my_champion.toLowerCase().replace(/[^a-z0-9]/g, '');
-            const enemySlug = m.enemy_champion.toLowerCase().replace(/[^a-z0-9]/g, '');
+            const myAvatar = escapeHtml(championAvatarUrl(m.my_champion));
+            const enemyAvatar = escapeHtml(championAvatarUrl(m.enemy_champion));
+            const gamesCount = Number(m.games || 0).toLocaleString();
 
             let counterItemsHtml = '';
             if (m.counter_items && m.counter_items.length > 0) {
@@ -105,7 +140,7 @@ function refreshLobby(force = false) {
                     <div style="margin-top: 10px;">
                         <span style="font-size: 11px; font-weight: 700; color: #38bdf8; text-transform: uppercase;">🛡️ Objetos Counter Recomendados:</span>
                         <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px;">
-                            ${m.counter_items.map(it => `<span class="rune-pill" style="border-color: #38bdf8; font-size: 11px;">${it}</span>`).join('')}
+                            ${m.counter_items.map(it => `<span class="rune-pill" style="border-color: #38bdf8; font-size: 11px;">${escapeHtml(it)}</span>`).join('')}
                         </div>
                     </div>
                 `;
@@ -115,7 +150,7 @@ function refreshLobby(force = false) {
             if (m.counter_notes && m.counter_notes.length > 0) {
                 counterNotesHtml = `
                     <div style="margin-top: 8px; font-size: 12px; color: #94a3b8;">
-                        ${m.counter_notes.map(n => `<div>• ${n}</div>`).join('')}
+                        ${m.counter_notes.map(n => `<div>• ${escapeHtml(n)}</div>`).join('')}
                     </div>
                 `;
             }
@@ -124,23 +159,23 @@ function refreshLobby(force = false) {
             matchupBanner.innerHTML = `
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
                     <span style="font-weight: 800; font-size: 14px; color: #fff;">🥊 ENFRENTAMIENTO DIRECTO EN LÍNEA:</span>
-                    <span class="diff-badge ${diffClass}">${m.difficulty}</span>
+                    <span class="diff-badge ${diffClass}">${escapeHtml(m.difficulty || '')}</span>
                 </div>
                 <div style="display: flex; align-items: center; justify-content: space-between; font-size: 15px; font-weight: 700; margin-bottom: 12px;">
                     <div style="display: flex; align-items: center; gap: 8px;">
-                        <img src="https://cdn5.lolalytics.com/champx46/${mySlug}.webp" style="width: 32px; height: 32px; border-radius: 6px;" onerror="this.style.display='none'">
+                        <img src="${myAvatar}" style="width: 32px; height: 32px; border-radius: 6px;" onerror="this.style.display='none'">
                         <span style="color: #38bdf8;">${escapeHtml(m.my_champion)}</span>
                     </div>
                     <span style="font-size: 13px; color: #64748b;">VS</span>
                     <div style="display: flex; align-items: center; gap: 8px;">
                         <span style="color: #f43f5e;">${escapeHtml(m.enemy_champion)}</span>
-                        <img src="https://cdn5.lolalytics.com/champx46/${enemySlug}.webp" style="width: 32px; height: 32px; border-radius: 6px;" onerror="this.style.display='none'">
+                        <img src="${enemyAvatar}" style="width: 32px; height: 32px; border-radius: 6px;" onerror="this.style.display='none'">
                     </div>
-                    <span style="color: ${wrColor}; font-size: 14px; margin-left: 16px;">${m.winrate}% Winrate (${m.games.toLocaleString()} partidas${(m.patches || []).length > 1 ? ` en ${m.patches.length} parches` : ''})</span>
+                    <span style="color: ${wrColor}; font-size: 14px; margin-left: 16px;">${escapeHtml(m.winrate)}% Winrate (${gamesCount} partidas${(m.patches || []).length > 1 ? ` en ${m.patches.length} parches` : ''})</span>
                 </div>
-                ${(m.patches || []).length > 1 ? `<div style="font-size: 11px; color: #94a3b8; margin: -6px 0 10px;" title="El ${m.winrate}% combina los parches: al empezar uno nuevo pesan más los anteriores y, a medida que el actual junta partidas, pasa a mandar él.">📊 Por parche: ${escapeHtml(patchCompareText(m.patches))}</div>` : ''}
+                ${(m.patches || []).length > 1 ? `<div style="font-size: 11px; color: #94a3b8; margin: -6px 0 10px;" title="El ${escapeHtml(m.winrate)}% combina los parches: al empezar uno nuevo pesan más los anteriores y, a medida que el actual junta partidas, pasa a mandar él.">📊 Por parche: ${escapeHtml(patchCompareText(m.patches))}</div>` : ''}
                 <div class="matchup-tip-box">
-                    <strong>💡 Consejo Táctico:</strong> ${m.tip}
+                    <strong>💡 Consejo Táctico:</strong> ${escapeHtml(m.tip || '')}
                     ${counterItemsHtml}
                     ${counterNotesHtml}
                 </div>
@@ -149,28 +184,32 @@ function refreshLobby(force = false) {
             matchupBanner.style.display = 'none';
         }
 
-        // Renderizar banner de sugerencias de counter en Champ Select si el enemigo eligió antes
-        if (data.counter_suggestions && counterBanner) {
+        // Renderizar banner de sugerencias de counter en Champ Select solo si el Asesor de Picks no cubre counters ya
+        const pickCoversCounters = typeof pickLastAdvice !== 'undefined'
+            && pickLastAdvice
+            && pickLastAdvice.status === 'ok'
+            && pickLastAdvice.lane_mode === 'counter';
+        if (data.counter_suggestions && counterBanner && !pickCoversCounters) {
             const cs = data.counter_suggestions;
-            const enemySlug = cs.enemy_champion.toLowerCase().replace(/[^a-z0-9]/g, '');
+            const enemyAvatar = escapeHtml(championAvatarUrl(cs.enemy_champion));
             counterBanner.style.display = 'block';
             counterBanner.innerHTML = `
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
                     <div style="display: flex; align-items: center; gap: 8px;">
-                        <img src="https://cdn5.lolalytics.com/champx46/${enemySlug}.webp" style="width: 28px; height: 28px; border-radius: 6px;">
+                        <img src="${enemyAvatar}" style="width: 28px; height: 28px; border-radius: 6px;" onerror="this.style.display='none'">
                         <span style="font-weight: 800; font-size: 13px; color: #e2e8f0;">Rival eligió a <strong style="color: #f43f5e;">${escapeHtml(cs.enemy_champion)}</strong>. ¡Counters recomendados para ganar la línea!</span>
                     </div>
                     <span style="font-size: 11px; color: #818cf8; font-weight: 600;">Lolalytics Meta</span>
                 </div>
                 <div style="display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px;">
-                    ${cs.counters.map(c => `
+                    ${(cs.counters || []).map(c => `
                         <div class="counter-card-item" style="padding: 6px 12px; flex: 1 1 auto; max-width: 220px;" data-action="open-build" data-champ="${escapeHtml(c.name)}"
                              title="${escapeHtml(`Winrate de ${c.name} contra ${cs.enemy_champion} combinando parches${(c.patches || []).length ? ` · ${patchCompareText(c.patches)}` : ''}`)}">
                             <div class="counter-item-info">
-                                <img src="${escapeHtml(c.avatar_url)}" style="width: 26px; height: 26px; border-radius: 6px;">
+                                <img src="${escapeHtml(c.avatar_url || championAvatarUrl(c.name))}" style="width: 26px; height: 26px; border-radius: 6px;" onerror="this.style.display='none'">
                                 <strong style="font-size: 12px; color: #fff;">${escapeHtml(c.name)}</strong>
                             </div>
-                            <span style="color: #22c55e; font-weight: 700; font-size: 12px;">${c.winrate}% vs ${escapeHtml(cs.enemy_champion)}</span>
+                            <span style="color: #22c55e; font-weight: 700; font-size: 12px;">${escapeHtml(c.winrate)}% vs ${escapeHtml(cs.enemy_champion)}</span>
                         </div>
                     `).join('')}
                 </div>
@@ -189,9 +228,18 @@ function refreshLobby(force = false) {
             enemiesSection.style.display = 'block';
             alertBox.style.display = 'block';
             alertBox.innerHTML = `<div class="last-game-note"><span><strong>🕘 Partida terminada.</strong> Te dejamos el último análisis de esa partida. Se reemplaza solo en cuanto entres a otra selección de campeones o partida.</span><button class="gp-btn gp-btn-ghost" id="clearLastGameBtn">✕ Descartar</button></div>`;
-            document.getElementById('clearLastGameBtn').addEventListener('click', () => {
-                window.pywebview.api.clear_last_game().then(() => { hideGamePlan(); refreshLobby(); });
-            });
+            const clearBtn = document.getElementById('clearLastGameBtn');
+            if (clearBtn) {
+                clearBtn.addEventListener('click', () => {
+                    window.pywebview.api.clear_last_game().then(() => {
+                        hideGamePlan();
+                        hidePickAdvice();
+                        hideDraftVerdict();
+                        hideLiveBuild();
+                        refreshLobby();
+                    }).catch(() => {});
+                });
+            }
         } else if (data.status === 'champ_select') {
             subtitle.innerText = `🟡 ${data.phase_name}`;
             enemiesSection.style.display = (data.enemies && data.enemies.length > 0) ? 'block' : 'none';
@@ -205,8 +253,12 @@ function refreshLobby(force = false) {
 
         const renderPlayerCard = (p) => {
             const isMeClass = p.is_me ? 'is-me' : '';
-            const rankStr = p.rank.tier !== 'UNRANKED' && p.rank.tier !== 'ANONIMO' ? `${p.rank.tier} ${p.rank.division} (${p.rank.lp} LP)` : p.rank.tier;
-            const wrStr = p.rank.tier !== 'UNRANKED' && p.rank.tier !== 'ANONIMO' ? `${p.rank.winrate}% WR` : '';
+            const rank = p.rank || { tier: 'UNRANKED', division: '', lp: 0, winrate: 0 };
+            const hasRank = rank.tier && rank.tier !== 'UNRANKED' && rank.tier !== 'ANONIMO';
+            const rankStr = hasRank
+                ? `${escapeHtml(rank.tier)} ${escapeHtml(rank.division || '')} (${escapeHtml(rank.lp ?? 0)} LP)`
+                : escapeHtml(rank.tier || 'UNRANKED');
+            const wrStr = hasRank ? `${escapeHtml(rank.winrate ?? 0)}% WR` : '';
             const champStr = p.champion_name ? `<span style="color: #f1f5f9; font-weight: 700;">${escapeHtml(p.champion_name)}</span>` : 'Eligiendo...';
 
             let badgesHtml = '';
@@ -231,11 +283,11 @@ function refreshLobby(force = false) {
 
                     <div class="scout-stats">
                         <span>Ranked: ${wrStr || 'Sin datos'}</span>
-                        <span>Racha: ${p.streak}</span>
+                        <span>Racha: ${escapeHtml(p.streak || '-')}</span>
                     </div>
 
                     <div style="font-size: 11px; color: #94a3b8;">
-                        <strong>Champs:</strong> ${escapeHtml(p.top_champions.join(', ')) || 'Sin datos'}
+                        <strong>Champs:</strong> ${escapeHtml((p.top_champions || []).join(', ')) || 'Sin datos'}
                     </div>
 
                     <div class="badges-container">
@@ -247,9 +299,11 @@ function refreshLobby(force = false) {
 
         alliesContainer.innerHTML = (data.allies || []).map(renderPlayerCard).join('');
         if (data.enemies && data.enemies.length > 0) {
-            enemiesContainer.innerHTML = (data.enemies || []).map(renderPlayerCard).join('');
+            enemiesContainer.innerHTML = data.enemies.map(renderPlayerCard).join('');
+        } else {
+            enemiesContainer.innerHTML = '';
         }
-    });
+    }).catch(() => {});
 }
 
 function renderTeamBalance(tb, container) {
@@ -260,14 +314,15 @@ function renderTeamBalance(tb, container) {
 
     container.style.display = 'block';
 
-    const allyProb = tb.ally_win_prob || 50;
-    const enemyProb = tb.enemy_win_prob || 50;
+    const allyProb = Number(tb.ally_win_prob) || 50;
+    const enemyProb = Number(tb.enemy_win_prob) || 50;
     const allyDmg = tb.allies_stats?.damage_profile || { ad_pct: 50, ap_pct: 50, tank_pct: 0, summary: 'N/A' };
     const enemyDmg = tb.enemies_stats?.damage_profile || { ad_pct: 50, ap_pct: 50, tank_pct: 0, summary: 'N/A' };
+    const verdictType = String(tb.verdict_type || 'balanced').replace(/[^a-z0-9_-]/gi, '');
 
     let enemyAlertHtml = '';
     if (enemyDmg.alert) {
-        enemyAlertHtml = `<div class="tb-alert-badge">${enemyDmg.alert}</div>`;
+        enemyAlertHtml = `<div class="tb-alert-badge">${escapeHtml(enemyDmg.alert)}</div>`;
     }
 
     const key = tb.key_players || {};
@@ -306,9 +361,9 @@ function renderTeamBalance(tb, container) {
             </div>
 
             <!-- Veredicto Táctico -->
-            <div class="tb-verdict-box ${tb.verdict_type || 'balanced'}">
-                <div class="tb-verdict-title">${tb.verdict_title}</div>
-                <div class="tb-verdict-desc">${tb.verdict_desc}</div>
+            <div class="tb-verdict-box ${verdictType}">
+                <div class="tb-verdict-title">${escapeHtml(tb.verdict_title || '')}</div>
+                <div class="tb-verdict-desc">${escapeHtml(tb.verdict_desc || '')}</div>
             </div>
 
             <!-- 3 Columnas Comparativas -->
@@ -319,33 +374,33 @@ function renderTeamBalance(tb, container) {
                     <div class="tb-stat-row">
                         <span class="tb-stat-label">Winrate Promedio</span>
                         <div class="tb-stat-val-group">
-                            <span style="color: #38bdf8;">${tb.allies_stats?.avg_winrate || 50}%</span>
+                            <span style="color: #38bdf8;">${escapeHtml(tb.allies_stats?.avg_winrate ?? 50)}%</span>
                             <span style="color: #64748b;">vs</span>
-                            <span style="color: #f43f5e;">${tb.enemies_stats?.avg_winrate || 50}%</span>
+                            <span style="color: #f43f5e;">${escapeHtml(tb.enemies_stats?.avg_winrate ?? 50)}%</span>
                         </div>
                     </div>
                     <div class="tb-stat-row">
                         <span class="tb-stat-label">Tier / Elo Medio</span>
                         <div class="tb-stat-val-group">
-                            <span style="color: #38bdf8;">${tb.allies_stats?.avg_tier || 'N/A'}</span>
+                            <span style="color: #38bdf8;">${escapeHtml(tb.allies_stats?.avg_tier || 'N/A')}</span>
                             <span style="color: #64748b;">vs</span>
-                            <span style="color: #f43f5e;">${tb.enemies_stats?.avg_tier || 'N/A'}</span>
+                            <span style="color: #f43f5e;">${escapeHtml(tb.enemies_stats?.avg_tier || 'N/A')}</span>
                         </div>
                     </div>
                     <div class="tb-stat-row">
                         <span class="tb-stat-label">KDA Promedio</span>
                         <div class="tb-stat-val-group">
-                            <span style="color: #38bdf8;">${tb.allies_stats?.avg_kda || 2.0}:1</span>
+                            <span style="color: #38bdf8;">${escapeHtml(tb.allies_stats?.avg_kda ?? 2.0)}:1</span>
                             <span style="color: #64748b;">vs</span>
-                            <span style="color: #f43f5e;">${tb.enemies_stats?.avg_kda || 2.0}:1</span>
+                            <span style="color: #f43f5e;">${escapeHtml(tb.enemies_stats?.avg_kda ?? 2.0)}:1</span>
                         </div>
                     </div>
                     <div class="tb-stat-row">
                         <span class="tb-stat-label">Rachas Positivas</span>
                         <div class="tb-stat-val-group">
-                            <span style="color: #22c55e;">🔥 ${tb.allies_stats?.streaks_win || 0}</span>
+                            <span style="color: #22c55e;">🔥 ${escapeHtml(tb.allies_stats?.streaks_win ?? 0)}</span>
                             <span style="color: #64748b;">vs</span>
-                            <span style="color: #f43f5e;">🔥 ${tb.enemies_stats?.streaks_win || 0}</span>
+                            <span style="color: #f43f5e;">🔥 ${escapeHtml(tb.enemies_stats?.streaks_win ?? 0)}</span>
                         </div>
                     </div>
                 </div>
@@ -354,23 +409,23 @@ function renderTeamBalance(tb, container) {
                 <div class="tb-card">
                     <div class="tb-card-title">🛡️ Perfil y Balance de Daño</div>
                     <div style="font-size: 11px; color: #94a3b8; display: flex; justify-content: space-between; margin-top: 2px;">
-                        <span>Aliados: ${allyDmg.summary}</span>
-                        <span style="color: #38bdf8; font-weight: 700;">${allyDmg.ad_pct}% AD / ${allyDmg.ap_pct}% AP</span>
+                        <span>Aliados: ${escapeHtml(allyDmg.summary || 'N/A')}</span>
+                        <span style="color: #38bdf8; font-weight: 700;">${escapeHtml(allyDmg.ad_pct ?? 50)}% AD / ${escapeHtml(allyDmg.ap_pct ?? 50)}% AP</span>
                     </div>
                     <div class="tb-dmg-bar">
-                        <div class="tb-dmg-ad" style="width: ${allyDmg.ad_pct}%;"></div>
-                        <div class="tb-dmg-ap" style="width: ${allyDmg.ap_pct}%;"></div>
-                        <div class="tb-dmg-tank" style="width: ${allyDmg.tank_pct}%;"></div>
+                        <div class="tb-dmg-ad" style="width: ${Number(allyDmg.ad_pct) || 0}%;"></div>
+                        <div class="tb-dmg-ap" style="width: ${Number(allyDmg.ap_pct) || 0}%;"></div>
+                        <div class="tb-dmg-tank" style="width: ${Number(allyDmg.tank_pct) || 0}%;"></div>
                     </div>
 
                     <div style="font-size: 11px; color: #94a3b8; display: flex; justify-content: space-between; margin-top: 6px;">
-                        <span>Rivales: ${enemyDmg.summary}</span>
-                        <span style="color: #f43f5e; font-weight: 700;">${enemyDmg.ad_pct}% AD / ${enemyDmg.ap_pct}% AP</span>
+                        <span>Rivales: ${escapeHtml(enemyDmg.summary || 'N/A')}</span>
+                        <span style="color: #f43f5e; font-weight: 700;">${escapeHtml(enemyDmg.ad_pct ?? 50)}% AD / ${escapeHtml(enemyDmg.ap_pct ?? 50)}% AP</span>
                     </div>
                     <div class="tb-dmg-bar">
-                        <div class="tb-dmg-ad" style="width: ${enemyDmg.ad_pct}%;"></div>
-                        <div class="tb-dmg-ap" style="width: ${enemyDmg.ap_pct}%;"></div>
-                        <div class="tb-dmg-tank" style="width: ${enemyDmg.tank_pct}%;"></div>
+                        <div class="tb-dmg-ad" style="width: ${Number(enemyDmg.ad_pct) || 0}%;"></div>
+                        <div class="tb-dmg-ap" style="width: ${Number(enemyDmg.ap_pct) || 0}%;"></div>
+                        <div class="tb-dmg-tank" style="width: ${Number(enemyDmg.tank_pct) || 0}%;"></div>
                     </div>
 
                     ${enemyAlertHtml}

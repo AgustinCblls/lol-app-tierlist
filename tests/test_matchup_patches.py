@@ -89,6 +89,19 @@ def test_flip_gives_the_matchup_from_the_other_side():
     assert other["games"] == 1300 and entry["winrate"] == 47.0          # no toca el original
 
 
+def test_flip_removes_emerald_plus_inflation_and_combines_delta2():
+    # En Esmeralda+ (media 51.6%), un matchup 50/50 aparece como 51.6% en la página del rival y delta2=0
+    cur = page("16.24", {**r("Lux", 51.6, 1000, all_wr=51.6), "delta2": 0.0})
+    hist = [page("16.23", {**r("Lux", 51.6, 5000, all_wr=51.6), "delta2": -0.4})]
+    lux = combine_patches(cur, hist)["matchups"]["Lux"]
+    assert lux["delta2"] == pytest.approx(-0.2, abs=0.05)
+    flipped = flip(lux, avg_winrate=51.6)
+    # Al descontar la inflación (+1.6%), el matchup parejo vuelve a 50.0% (no 48.4% "flojo")
+    assert flipped["winrate"] == 50.0
+    assert flipped["patches"][0]["winrate"] == 50.0
+    assert flipped["delta2"] == pytest.approx(0.2, abs=0.05)
+
+
 # ---------------------------------------------------------------------------- el cliente
 
 class Pages:

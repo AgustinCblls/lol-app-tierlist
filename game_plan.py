@@ -280,10 +280,29 @@ def _norm(name: Any) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
 
 
+# Grupos de objetos mutuamente exclusivos en LoL (el juego impide comprar dos del mismo grupo)
+EXCLUSIVE_ITEM_GROUPS = {
+    "armor_pen": {"lorddominiksregards", "mortalreminder", "seryldasgrudge", "blackcleaver", "terminus"},
+    "magic_pen": {"voidstaff", "cryptbloom", "bloodletterscurse"},
+    "lifeline": {"steraksgage", "mawofmalmortius", "immortalshieldbow", "archangelsstaff", "seraphsembrace"},
+    "hydra": {"ravenoushydra", "titanichydra", "profanehydra", "stridebreaker"},
+    "tear": {"manamune", "muramana", "archangelsstaff", "seraphsembrace", "wintersapproach", "fimbulwinter"},
+    "immolate": {"sunfireaegis", "hollowradiance"},
+}
+
+
+def _exclusive_groups(item_id: Any) -> set:
+    name = _norm(get_ddragon().item_name(item_id))
+    return {group for group, members in EXCLUSIVE_ITEM_GROUPS.items() if name in members}
+
+
 def damage_split(players: List[Dict[str, Any]]) -> Dict[str, List[str]]:
     """Campeones de un equipo por tipo de daño ("ad", "ap", "tank") según Data Dragon; los desconocidos no cuentan."""
     split: Dict[str, List[str]] = {"ad": [], "ap": [], "tank": []}
     for p in players:
+        # Los enchanters marcados en build_context no cuentan como amenaza AP principal para descartar armadura
+        if p.get("enchanter"):
+            continue
         if p.get("damage") in split and _champion_ready(p.get("champion")):
             split[p["damage"]].append(p["champion"])
     return split
@@ -675,6 +694,7 @@ class GamePlanService:
                 # Posición deducida (Smite + meta) porque el juego aún no la confirmó
                 "role_inferred": bool(p.get("position_inferred")),
                 "damage": dd.damage_type(p.get("champion_id") or p.get("champion_name")) or "",
+                "enchanter": dd.is_enchanter(p.get("champion_id") or p.get("champion_name")),
                 "rank": _rank_text(p),
                 # Hechizos de invocador (Flash, Teleport, Ignite...): cambian cómo se juega la línea
                 "spells": [s for s in p.get("spells") or [] if s],
@@ -707,6 +727,7 @@ class GamePlanService:
         return {
             "phase": scout["status"],
             "patch": dd.version,
+            "game_mode": str(scout.get("game_mode") or "").upper(),
             "me": {**describe(me), "role": my_role},
             "allies": [describe(p) for p in allies if not p.get("is_me") and _champion_ready(p.get("champion_name"))],
             "enemies": [describe(e) for e in enemies],
@@ -722,7 +743,11 @@ class GamePlanService:
     def cache_key(ctx: Dict[str, Any]) -> str:
         def team(players: List[Dict[str, Any]]) -> str:
             return ",".join(sorted(f"{p['champion']}:{p['role']}" for p in players))
-        return "|".join([ctx["phase"], ctx["me"]["champion"], ctx["me"]["role"], team(ctx["allies"]), team(ctx["enemies"])])
+        mode = ctx.get("game_mode") or ""
+        parts = [ctx["phase"], ctx["me"]["champion"], ctx["me"]["role"], team(ctx["allies"]), team(ctx["enemies"])]
+        if mode and mode != "CLASSIC":
+            parts.insert(0, mode)
+        return "|".join(parts)
 
     @staticmethod
     def player_details(p: Dict[str, Any]) -> str:
@@ -768,8 +793,20 @@ class GamePlanService:
 
         me = ctx["me"]
         my_extra = details(me)
+        game_mode = ctx.get("game_mode") or ""
+        mode_note = []
+        if game_mode == "ARAM":
+            mode_note = [
+                "Modo de juego: ARAM (Abismo de los Lamentos — un solo carril 5v5, sin jungla, sin dragones ni Barón, "
+                "sin volver a base a comprar hasta morir). Adapta toda la estrategia, objetivos, posicionamiento y objetos a ARAM."
+            ]
+        elif game_mode == "CHERRY":
+            mode_note = [
+                "Modo de juego: Arena (rondas 2v2 sin carriles, sin jungla ni objetivos épicos). Adapta la estrategia y objetos a Arena."
+            ]
         parts = [
             f"Parche {ctx['patch']}. Fase: {'Pantalla de carga' if ctx['phase'] == 'in_game' else 'Selección de campeones'}.",
+            *mode_note,
             f"TÚ: {me['champion']} en {me['role'] or 'rol desconocido'}"
             f"{', daño ' + me['damage'].upper() if me['damage'] else ''} ({me['rank']}{'; ' + my_extra if my_extra else ''}).",
             "",
@@ -857,7 +894,8 @@ class GamePlanService:
         if force and ctx["phase"] == "champ_select" and not ctx["enemies"]:
             return {"status": "waiting", "message": "Espera a ver algún pick rival para generar la estrategia."}
 
-        key = f"{provider}|{self.cache_key(ctx)}"
+        model = self.model_for(provider)
+        key = f"{provider}|{model}|{self.cache_key(ctx)}"
         # Un solo pedido a la vez: los refrescos de la interfaz esperan y luego leen la caché
         with self._lock:
             if not force:
@@ -918,9 +956,12 @@ class GamePlanService:
         support. Sin datos del campeón o del objeto no se descarta nada.
         """
         dd = get_ddragon()
+        me = me or {}
+        # Cassiopeia no puede comprar botas en LoL
+        if dd.item_is_boots(item_id) and _norm(me.get("champion")) == "cassiopeia":
+            return False
         if pool and item_id in pool:
             return True
-        me = me or {}
         role = str(me.get("role") or "").lower()
         if dd.item_from_quest(item_id):   # objeto de support (las mejoras de World Atlas)
             return not role or role in SUPPORT_ROLES
@@ -1045,7 +1086,7 @@ class GamePlanService:
             bought = 0
             for name in (base or {}).get("core") or []:
                 item = cls._resolve_item(name)
-                if item and dd.item_is_boots(item["id"]):
+                if item and dd.item_is_boots(item["id"]) and fits(item["id"]):
                     boots, boots_after = {**item, "from_base": True}, min(bought, len(core))
                     seen.add(item["id"])
                     break
@@ -1120,15 +1161,22 @@ class GamePlanService:
 
     @staticmethod
     def _conflicts(item: Dict[str, Any], taken: List[Dict[str, Any]], replaced: Optional[Dict[str, Any]],
-                   checks: Optional[tuple] = None) -> bool:
+                   checks: Optional[tuple] = None, check_exclusives: bool = True) -> bool:
         """
-        Si el objeto choca con los que ya están: la anticuración no se acumula y solo se lleva un objeto de
-        support. Solo vale si reemplaza justo al objeto con el que chocaría.
+        Si el objeto choca con los que ya están: la anticuración no se acumula, solo se lleva un objeto de
+        support y los grupos exclusivos del juego (dos Penetraciones, dos Lifeline, dos Hydras, dos Lágrimas,
+        dos Immolate) no se pueden comprar juntos. Solo vale si reemplaza justo al objeto con el que chocaría.
         """
         dd = get_ddragon()
         for check in checks or (dd.item_antiheal, dd.item_from_quest):
             if check(item["id"]):
                 clash = [i for i in taken if check(i["id"])]
+                if clash and not (replaced and len(clash) == 1 and clash[0]["id"] == replaced["id"]):
+                    return True
+        if check_exclusives:
+            groups = _exclusive_groups(item["id"])
+            for group in groups:
+                clash = [i for i in taken if group in _exclusive_groups(i["id"])]
                 if clash and not (replaced and len(clash) == 1 and clash[0]["id"] == replaced["id"]):
                     return True
         return False
@@ -1151,8 +1199,9 @@ class GamePlanService:
                 continue
             # Unas botas solo pueden cambiar a las botas de la build
             replaced = boots if dd.item_is_boots(item["id"]) else by_name.get(_norm(_strip_marks(entry.get("replaces"))))
-            if cls._conflicts(item, [*build, *out], replaced):
-                log.info("Situacional de la IA descartado (anticuración u objeto de support repetidos): %s", item["name"])
+            # Comprobar conflictos contra la build (dos situacionales son alternativas excluyentes entre sí)
+            if cls._conflicts(item, build, replaced):
+                log.info("Situacional de la IA descartado (conflicto de pasiva exclusiva/support/anticuración): %s", item["name"])
                 continue
             if replaced:
                 item["replaces"] = replaced["name"]
@@ -1465,7 +1514,8 @@ class GamePlanService:
         request: Dict[str, Any] = {
             "model": model,
             "max_tokens": 16000,
-            "system": system,
+            # Prompt caching de Anthropic: el system prompt estático se cachea efímeramente entre consultas
+            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
             "messages": [{"role": "user", "content": prompt}],
             "output_config": {"effort": effort, "format": {"type": "json_schema", "schema": schema}},
         }
@@ -1503,9 +1553,12 @@ class GamePlanService:
 
         usage = getattr(response, "usage", None)
         if usage is not None:
+            cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
+            cache_write = getattr(usage, "cache_creation_input_tokens", 0) or 0
+            cache_info = f" (cache: {cache_read} leídos, {cache_write} escritos)" if (cache_read or cache_write) else ""
             # Los tokens de salida incluyen el razonamiento: dicen si una respuesta lenta fue por pensar de más
-            log.info("Respuesta de %s: %s tokens de entrada y %s de salida", label,
-                     getattr(usage, "input_tokens", "?"), getattr(usage, "output_tokens", "?"))
+            log.info("Respuesta de %s: %s tokens de entrada%s y %s de salida", label,
+                     getattr(usage, "input_tokens", "?"), cache_info, getattr(usage, "output_tokens", "?"))
         if response.stop_reason == "refusal":
             raise PlanError("Claude no pudo generar la estrategia para esta partida.")
         if response.stop_reason == "max_tokens":
@@ -1612,6 +1665,7 @@ class GamePlanService:
             return {"status": "not_configured", "message": "Configura la IA con el botón «🧠 IA»."}
         candidates = {c["champion"] for key in ("meta", "lane", "pool")
                       for c in (advice.get(key) or [])[:PICKS_PROMPT_LIST_SIZE]}
+        candidates |= {a["champion"] for a in (advice.get("angles") or []) if a.get("champion")}
         if not candidates:
             return {"status": "error", "message": "No hay candidatos para analizar."}
 
@@ -1675,6 +1729,13 @@ class GamePlanService:
         patches = advice.get("data_patches") or []
         data_lines = [f"Matchups combinando los parches {', '.join(patches)} (el actual es {patches[0]}; "
                       "con pocas partidas del actual pesan más los anteriores)."] if len(patches) > 1 else []
+        angles = advice.get("angles") or []
+        angle_lines = []
+        if angles:
+            angle_lines = ["", "Enfoques tácticos detectados (cada uno prioriza un criterio distinto sin mezclar probabilidades):"]
+            for ang in angles:
+                wr_txt = f" ({ang['winrate']}% WR)" if ang.get("winrate") is not None else ""
+                angle_lines.append(f"- {ang.get('badge') or ang.get('kind')}: {ang.get('champion')}{wr_txt} — {ang.get('reason') or ''}")
         return "\n".join([
             f"Mi rol: {advice.get('role_name') or advice.get('my_role')}.",
             lane_line,
@@ -1683,6 +1744,7 @@ class GamePlanService:
             f"El rival ya eligió: {', '.join(advice.get('enemies') or []) or 'nadie'}.",
             f"Baneados: {', '.join(advice.get('bans') or []) or 'ninguno'}.",
             f"A mi equipo le falta: {', '.join(needs) or 'nada en particular'}.",
+            *angle_lines,
             "",
             "Mejores picks del meta para mi rol (candidatos, con datos de Lolalytics):",
             *entries(advice.get("meta")),

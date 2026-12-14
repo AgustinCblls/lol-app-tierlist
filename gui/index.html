@@ -56,7 +56,7 @@
             </div>
 
             <!-- Switch Auto-Runas -->
-            <div class="toggle-container" id="autoRuneToggle" title="Aplica las mejores runas de Lolalytics al fijar campeón">
+            <div class="toggle-container" id="autoRuneToggle" role="switch" aria-checked="true" tabindex="0" title="Aplica las mejores runas de Lolalytics (y las de la IA al cerrarse el draft) al fijar campeón">
                 <span style="font-size: 12px; font-weight: 600; color: #94a3b8;">Auto-Runas</span>
                 <div class="toggle-switch active" id="toggleSwitch">
                     <div class="toggle-knob"></div>
@@ -81,6 +81,7 @@
                 <button class="nav-tab" data-tab="scout-tab" title="Scouting de Lobby">
                     <span class="nav-icon">👥</span>
                     <span class="nav-text">Scouting de Lobby</span>
+                    <span class="nav-live-badge" id="scoutLiveBadge"></span>
                 </button>
                 <button class="nav-tab" data-tab="matchup-tab" title="Matchups & Counters">
                     <span class="nav-icon">🥊</span>
@@ -113,7 +114,10 @@
                     <button class="lane-btn" data-lane="bottom">ADC</button>
                     <button class="lane-btn" data-lane="support">Support</button>
                 </div>
-                <div class="patch-pill" id="patchPill">Cargando meta de Lolalytics...</div>
+                <div class="tierlist-right-controls">
+                    <input type="text" class="tier-search-input" id="tierSearchInput" placeholder="Filtrar campeón..." autocomplete="off">
+                    <div class="patch-pill" id="patchPill">Cargando meta de Lolalytics...</div>
+                </div>
             </div>
 
             <div class="tier-table-container">
@@ -143,7 +147,7 @@
         <!-- PESTAÑA 2: BUILDS Y RUNAS -->
         <section class="tab-pane" id="build-tab">
             <div class="search-bar-container" style="margin-bottom: 12px;">
-                <input type="text" class="search-input" id="champSearchInput" placeholder="Escribe el nombre de un campeón (ej: Lux, Karma, Aatrox, Jinx)...">
+                <input type="text" class="search-input" id="champSearchInput" list="championsDatalist" placeholder="Escribe el nombre de un campeón (ej: Lux, Karma, Aatrox, Jinx)...">
                 <button class="btn-primary" style="width: auto; padding: 0 24px;" id="searchBtn">Buscar Build</button>
             </div>
 
@@ -340,10 +344,10 @@
 
             <!-- MODO 1: COMPARADOR 1 VS 1 -->
             <div id="matchup1v1Section">
-                <div class="search-bar-container" style="gap: 16px;">
-                    <input type="text" class="search-input" id="matchupMyChamp" placeholder="Tu Campeón (ej: Aatrox, Jinx, Ahri)...">
-                    <span style="display: flex; align-items: center; font-weight: 800; color: #64748b;">VS</span>
-                    <input type="text" class="search-input" id="matchupEnemyChamp" placeholder="Campeón Rival (ej: Fiora, Caitlyn, Zed)...">
+                <div class="search-bar-container" style="gap: 12px;">
+                    <input type="text" class="search-input" id="matchupMyChamp" list="championsDatalist" placeholder="Tu Campeón (ej: Aatrox, Jinx, Ahri)...">
+                    <button type="button" class="swap-matchup-btn" id="swapMatchupBtn" title="Intercambiar campeones (⇄)">⇄</button>
+                    <input type="text" class="search-input" id="matchupEnemyChamp" list="championsDatalist" placeholder="Campeón Rival (ej: Fiora, Caitlyn, Zed)...">
                     <button class="btn-primary" style="width: auto; padding: 0 24px;" id="compareMatchupBtn">Comparar</button>
                 </div>
 
@@ -360,7 +364,7 @@
             <!-- MODO 2: EXPLORADOR DE COUNTERS -->
             <div id="matchupCountersSection" style="display: none;">
                 <div class="search-bar-container" style="gap: 16px;">
-                    <input type="text" class="search-input" id="countersChampInput" placeholder="Escribe un campeón para ver sus peores y mejores matchups (ej: Aatrox, Yasuo, Jinx)...">
+                    <input type="text" class="search-input" id="countersChampInput" list="championsDatalist" placeholder="Escribe un campeón para ver sus peores y mejores matchups (ej: Aatrox, Yasuo, Jinx)...">
                     <button class="btn-primary" style="width: auto; padding: 0 24px;" id="searchCountersBtn">Buscar Counters</button>
                 </div>
 
@@ -479,6 +483,9 @@
         </section>
     </main>
     </div> <!-- fin .app-body-wrapper -->
+
+    <datalist id="championsDatalist"></datalist>
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
     <!-- Scripts clásicos (no módulos): comparten estado global y se cargan en este orden -->
     <script src="js/core.js"></script>

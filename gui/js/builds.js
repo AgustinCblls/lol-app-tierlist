@@ -1,7 +1,10 @@
 // 2. Cargar Build de un Campeon
+let buildRequestId = 0;
+
 function loadBuild(champName, role = currentBuildRole) {
+    const reqId = ++buildRequestId;
     document.getElementById('buildEmptyState').style.display = 'block';
-    const roleLabel = role && role !== 'all' ? ` para ${role.toUpperCase()}` : '';
+    const roleLabel = role && role !== 'all' ? ` para ${escapeHtml(String(role).toUpperCase())}` : '';
     document.getElementById('buildEmptyState').innerHTML = `<h3>Buscando build óptima para ${escapeHtml(champName)}${roleLabel}...</h3>`;
     document.getElementById('buildContent').style.display = 'none';
 
@@ -10,7 +13,11 @@ function loadBuild(champName, role = currentBuildRole) {
     loadBuildCounters(champName, role);
 
     window.pywebview.api.get_champion_build(champName, role).then(data => {
-        if (!data || !data.most_popular) return;
+        if (reqId !== buildRequestId) return;
+        if (!data || !data.most_popular) {
+            document.getElementById('buildEmptyState').innerHTML = `<h3 style="color: #f43f5e;">No se encontró la build de ${escapeHtml(champName)}</h3>`;
+            return;
+        }
 
         const pop = data.most_popular;
         currentLoadedBuild = {
@@ -57,12 +64,14 @@ function loadBuild(champName, role = currentBuildRole) {
         document.getElementById('startItemsList').innerHTML = pop.items.starting.map(i => iconPill(i.name, itemIcon(i.id))).join('');
         document.getElementById('coreItemsList').innerHTML = pop.items.core.map(i => iconPill(i.name, itemIcon(i.id), 'border-color: #2563eb;')).join('');
     }).catch(err => {
+        if (reqId !== buildRequestId) return;
         document.getElementById('buildEmptyState').innerHTML = `<h3 style="color: #ef4444;">Error al cargar la build</h3><p>${escapeHtml(err)}</p>`;
     });
 
     // Consultar roles viables del campeón para indicar cuáles están disponibles
     if (window.pywebview.api.get_champion_roles) {
         window.pywebview.api.get_champion_roles(champName).then(roles => {
+            if (reqId !== buildRequestId || !Array.isArray(roles)) return;
             const roleBtns = document.querySelectorAll('.build-role-btn');
             roleBtns.forEach(btn => {
                 const r = btn.getAttribute('data-role');
@@ -76,7 +85,7 @@ function loadBuild(champName, role = currentBuildRole) {
                     btn.style.borderColor = '#233045';
                 }
             });
-        });
+        }).catch(() => {});
     }
 }
 

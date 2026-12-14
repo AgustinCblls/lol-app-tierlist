@@ -171,3 +171,72 @@ def test_live_build_api_without_ai_build_or_game(tmp_path):
     assert no_game.get_live_build() == {"status": "idle"}
     api._showing_last_game = True
     assert api.get_live_build() == {"status": "idle"}
+
+
+def test_dorans_blade_does_not_trigger_antiheal_at_minute_zero(fake_ddragon):
+    fake_ddragon._data["items"][1055] = {
+        "name": "Doran's Blade", "purchasable": True, "sr": True, "complete": False,
+        "boots": False, "gold": 450, "starter": True, "recipe": [], "tags": ["Damage", "Health", "LifeSteal"],
+        "antiheal": False,
+    }
+    raw = {
+        "activePlayer": {"riotId": "Yo#LA2", "summonerName": "Yo#LA2", "currentGold": 500},
+        "allPlayers": [
+            player("Yo#LA2", "Lux", "ORDER"),
+            {"riotId": "Top#1", "summonerName": "Top#1", "championName": "Zed", "rawChampionName": "game_character_displayname_Zed",
+             "team": "CHAOS", "items": [{"itemID": 1055, "count": 1}], "scores": {"kills": 0, "deaths": 0, "assists": 0}},
+            {"riotId": "Adc#1", "summonerName": "Adc#1", "championName": "Jinx", "rawChampionName": "game_character_displayname_Jinx",
+             "team": "CHAOS", "items": [{"itemID": 1055, "count": 1}], "scores": {"kills": 0, "deaths": 0, "assists": 0}},
+        ],
+        "gameData": {"gameTime": 45},
+    }
+    assert live_alerts(parse_game(raw), CANDIDATES, "ap") == []
+
+
+def test_next_purchase_handles_tear_evolution_other_boots_magical_footwear_and_6_slots(fake_ddragon):
+    # Añadimos Manamune (3004) -> Muramana (3042), Plated Steelcaps (3047) y Magical Footwear (2422)
+    fake_ddragon._data["items"][3004] = item("Manamune", 2900, [], ["Damage"])
+    fake_ddragon._data["items"][3042] = item("Muramana", 2900, [], ["Damage"])
+    fake_ddragon._data["items"][3047] = item("Plated Steelcaps", 1200, [1001], ["Armor", "Boots"], boots=True)
+    fake_ddragon._data["items"][2422] = {"name": "Slightly Magical Footwear", "purchasable": False, "sr": True,
+                                         "complete": False, "boots": False, "gold": 300, "starter": False,
+                                         "recipe": [], "tags": ["Boots"], "antiheal": False}
+    fake_ddragon._data["items"][3340] = {"name": "Stealth Ward", "purchasable": True, "sr": True,
+                                         "complete": False, "boots": False, "gold": 0, "starter": False,
+                                         "recipe": [], "tags": ["Trinket"], "antiheal": False}
+
+    # Muramana satisface Manamune, y Steelcaps compradas in-game satisfacen el slot de Ionian Boots
+    order = [3004, ID["Ionian Boots of Lucidity"], ID["Moonstone Renewer"]]
+    res = next_purchase(order, [3042, 3047], 0)
+    assert res["progress"][0]["done"] is True and res["progress"][1]["done"] is True
+    assert res["target"] == ID["Moonstone Renewer"]
+
+    # Slightly Magical Footwear descuenta los 300g de Boots básicas al mejorar botas
+    res_boot = next_purchase([ID["Ionian Boots of Lucidity"]], [2422], 600)
+    assert res_boot["remaining"] == 600 and res_boot["buy"] == [ID["Ionian Boots of Lucidity"]]
+
+    # Con 6 objetos en inventario (+ trinket que no ocupa hueco): no recomienda comprar componente nuevo sin hueco
+    full_inv = [3042, 3047, ID["Locket of the Iron Solari"], ID["Mikael's Blessing"], ID["Ardent Censer"],
+                ID["Health Potion"], ID["Health Potion"], 3340]
+    blocked = next_purchase([ID["Moonstone Renewer"]], full_inv, 1000)
+    assert blocked["buy"] == []
+    # Pero si ya tienes Kindlegem dentro de esos 6 huecos, sí puedes mejorarlo/completar Moonstone (libera hueco)
+    upgradable = [3042, 3047, ID["Locket of the Iron Solari"], ID["Mikael's Blessing"], ID["Kindlegem"],
+                  ID["Health Potion"], 3340]
+    can_finish = next_purchase([ID["Moonstone Renewer"]], upgradable, 1400)
+    assert can_finish["buy"] == [ID["Moonstone Renewer"]]
+
+
+def test_parse_game_prefers_exact_riot_id_over_shared_game_name():
+    raw = {
+        "activePlayer": {"riotId": "Alex#EUW", "riotIdGameName": "Alex", "currentGold": 500},
+        "allPlayers": [
+            {"riotId": "Alex#NA1", "riotIdGameName": "Alex", "championName": "Zed",
+             "rawChampionName": "game_character_displayname_Zed", "team": "CHAOS", "items": [], "scores": {}},
+            {"riotId": "Alex#EUW", "riotIdGameName": "Alex", "championName": "Lux",
+             "rawChampionName": "game_character_displayname_Lux", "team": "ORDER", "items": [], "scores": {}},
+        ],
+        "gameData": {"gameTime": 100},
+    }
+    g = parse_game(raw)
+    assert g["me"]["champion"] == "Lux" and [e["champion"] for e in g["enemies"]] == ["Zed"]

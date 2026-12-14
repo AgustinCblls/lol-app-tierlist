@@ -23,7 +23,16 @@ HEALER_MIN_TIME = 600     # contra campeones que curan, la anticuración se avis
 MAX_ALERTS = 3
 # Campeones cuya curación es parte de su fuerza (la anticuración les quita mucho)
 HEALERS = {"Soraka", "Yuumi", "Sona", "Nami", "Milio", "Seraphine", "Aatrox", "Vladimir", "Sylas", "Warwick",
-           "Dr. Mundo", "Swain", "Fiddlesticks", "Briar", "Illaoi", "Olaf"}
+           "Dr. Mundo", "Swain", "Fiddlesticks", "Briar", "Illaoi", "Olaf", "Kayn", "Fiora", "Zac", "Maokai",
+           "Darius", "Nasus", "Trundle", "Nilah", "Samira", "Ambessa"}
+# Objetos completos con fuerte curación propia que no siempre llevan tag LifeSteal/SpellVamp en Data Dragon
+SUSTAIN_ITEM_NAMES = {"sundered sky", "riftmaker", "unending despair"}
+# Objetos cuya ID cambia al completarse su transformación (Lágrima)
+EVOLVED_EQUIV = {3004: (3042,), 3003: (3040,), 3119: (3121,)}
+BASIC_BOOTS_ID = 1001
+MAGICAL_BOOTS_ID = 2422
+TRINKET_IDS = {3330, 3340, 3363, 3364}
+INVENTORY_SLOTS = 6
 AD_TAGS = {"Damage", "CriticalStrike", "ArmorPenetration"}
 DEFENSE_TAG = {"ad": "Armor", "ap": "SpellBlock"}
 DEFENSE_TEXT = {"ad": "armadura", "ap": "resistencia mágica"}
@@ -42,9 +51,14 @@ def parse_game(data: Any) -> Optional[Dict[str, Any]]:
     players = data.get("allPlayers") or []
     if "currentGold" not in active or not players:
         return None
-    ids = lambda p: {p.get(k) for k in ("riotId", "summonerName", "riotIdGameName")} - {None, ""}
-    mine = ids(active)
-    me = next((p for p in players if ids(p) & mine), None)
+    # Primero coincidencia exacta por riotId o summonerName (evita colisión si dos jugadores comparten nombre sin #TAG)
+    exact_ids = lambda p: {p.get(k) for k in ("riotId", "summonerName")} - {None, ""}
+    mine_exact = exact_ids(active)
+    me = next((p for p in players if exact_ids(p) & mine_exact), None)
+    if not me:
+        my_game_name = active.get("riotIdGameName")
+        if my_game_name:
+            me = next((p for p in players if p.get("riotIdGameName") == my_game_name), None)
     if not me:
         return None
     dd = get_ddragon()
@@ -68,11 +82,50 @@ def parse_game(data: Any) -> Optional[Dict[str, Any]]:
 
 # ------------------------------------------------------------------------- próxima compra
 
+def _is_trinket(item_id: int) -> bool:
+    if item_id in TRINKET_IDS:
+        return True
+    dd = get_ddragon()
+    return "Trinket" in dd.item_tags(item_id)
+
+
+def _occupied_slots(owned_items: Iterable[int]) -> int:
+    """Huecos reales de inventario usados (de 6), excluyendo el trinket y agrupando consumibles apilables."""
+    dd = get_ddragon()
+    slots = 0
+    seen_consumables = set()
+    for item_id in owned_items:
+        if not item_id or _is_trinket(item_id):
+            continue
+        tags = dd.item_tags(item_id)
+        if "Consumable" in tags or item_id in (2003, 2055, 2031, 2010):
+            if item_id not in seen_consumables:
+                seen_consumables.add(item_id)
+                slots += 1
+        else:
+            slots += 1
+    return slots
+
+
+def _consume_owned(item_id: int, owned: Counter) -> bool:
+    """Consume item_id de owned (incluyendo botas mágicas para Boots y evoluciones de Lágrima)."""
+    if owned[item_id] > 0:
+        owned[item_id] -= 1
+        return True
+    if item_id == BASIC_BOOTS_ID and owned[MAGICAL_BOOTS_ID] > 0:
+        owned[MAGICAL_BOOTS_ID] -= 1
+        return True
+    for alt in EVOLVED_EQUIV.get(item_id, ()):
+        if owned[alt] > 0:
+            owned[alt] -= 1
+            return True
+    return False
+
+
 def _cost_to_finish(item_id: int, owned: Counter) -> int:
     """Oro que falta para tener el objeto contando lo que ya tienes (consume de owned los componentes que usa)."""
     dd = get_ddragon()
-    if owned[item_id] > 0:
-        owned[item_id] -= 1
+    if _consume_owned(item_id, owned):
         return 0
     total = dd.item_gold(item_id) or 0
     recipe = dd.item_recipe(item_id)
@@ -82,40 +135,51 @@ def _cost_to_finish(item_id: int, owned: Counter) -> int:
     return combine + sum(_cost_to_finish(c, owned) for c in recipe)
 
 
-def _shopping(item_id: int, owned: Counter, gold: int) -> Tuple[List[int], int]:
+def _shopping(item_id: int, owned: Counter, gold: int, free_slots: int) -> Tuple[List[int], int, int]:
     """
-    Qué comprar ya hacia el objeto con tu oro: el objeto entero si te alcanza; si no, sus componentes más caros
-    que puedas pagar (de mayor a menor). Devuelve los objetos y el oro que gastan.
+    Qué comprar ya hacia el objeto con tu oro y los huecos libres de inventario (6 máx): el objeto entero
+    si te alcanza y cabe (completar desde ≥1 componente libera/mantiene hueco); si no, sus componentes más
+    caros que puedas pagar y que quepan. Devuelve (objetos, oro_gastado, huecos_libres_restantes).
     """
     dd = get_ddragon()
     trial = Counter(owned)
+    before_count = sum(trial.values())
     cost = _cost_to_finish(item_id, trial)
-    if cost <= gold:
+    consumed = before_count - sum(trial.values())
+    net_slots = 1 - consumed  # +1 si es componente nuevo sin usar inventario, <=0 si mejora algo que ya tienes
+    if cost <= gold and net_slots <= free_slots:
         owned.clear()
         owned.update(trial)
-        return [item_id], cost
+        return [item_id], cost, free_slots - net_slots
     bought, spent = [], 0
     for component in sorted(dd.item_recipe(item_id), key=lambda c: -(dd.item_gold(c) or 0)):
-        if owned[component] > 0:
-            owned[component] -= 1       # ya lo tienes
+        if _consume_owned(component, owned):
             continue
-        more, cost = _shopping(component, owned, gold - spent)
+        more, comp_cost, free_slots = _shopping(component, owned, gold - spent, free_slots)
         bought += more
-        spent += cost
-    return bought, spent
+        spent += comp_cost
+    return bought, spent, free_slots
 
 
 def next_purchase(order: Iterable[int], owned_items: Iterable[int], gold: int) -> Dict[str, Any]:
     """
     La próxima compra del orden de la build (el primer objeto que aún no tienes) y qué objetos del orden
     ya tienes. Las mejoras del objeto de support no se compran: se completan con su misión.
+    Reconoce evoluciones de Lágrima (Muramana, Seraph's, Fimbulwinter), botas alternativas ya compradas,
+    Botas Mágicas (runa) y el límite de 6 huecos de inventario.
     """
     dd = get_ddragon()
-    owned = Counter(owned_items)
+    owned_list = list(owned_items)
+    owned = Counter(owned_list)
+    free_slots = max(0, INVENTORY_SLOTS - _occupied_slots(owned_list))
     progress, target = [], None
     for item_id in order:
-        if owned[item_id] > 0:
-            owned[item_id] -= 1
+        if _consume_owned(item_id, owned):
+            progress.append({"id": item_id, "done": True})
+        elif dd.item_is_boots(item_id) and any(dd.item_is_boots(oid) and owned[oid] > 0 for oid in list(owned)):
+            # En LoL solo puedes llevar un par de botas: si compraste otras (p. ej. situacionales), el hueco está cubierto
+            other_boot = next(oid for oid in list(owned) if dd.item_is_boots(oid) and owned[oid] > 0)
+            owned[other_boot] -= 1
             progress.append({"id": item_id, "done": True})
         elif dd.item_from_quest(item_id):
             progress.append({"id": item_id, "done": False, "quest": True})
@@ -125,7 +189,7 @@ def next_purchase(order: Iterable[int], owned_items: Iterable[int], gold: int) -
     if target is None:
         return {"progress": progress, "target": None}
     remaining = _cost_to_finish(target, Counter(owned))
-    buy, spent = _shopping(target, Counter(owned), gold)
+    buy, spent, _ = _shopping(target, Counter(owned), gold, free_slots)
     return {"progress": progress, "target": target, "remaining": remaining, "buy": buy, "spent": spent,
             "missing": max(0, remaining - gold)}
 
@@ -196,10 +260,18 @@ def live_alerts(game: Dict[str, Any], candidates: List[int],
                            "item": None})
 
     # 2. Mucha curación: anticuración (si aún no tienes)
+    # Solo objetos completos (evita que 2 Doran's Blade en minuto 0 disparen anticuración)
     if not any(dd.item_antiheal(i) for i in mine):
         healers = [e["champion"] for e in enemies if e["champion"] in HEALERS]
-        vamps = [e["champion"] for e in enemies
-                 for i in e["items"] if set(dd.item_tags(i)) & {"LifeSteal", "SpellVamp"}]
+
+        def is_sustain_item(item_id: int) -> bool:
+            if not dd.item_is_complete(item_id):
+                return False
+            if set(dd.item_tags(item_id)) & {"LifeSteal", "SpellVamp"}:
+                return True
+            return (dd.item_name(item_id) or "").strip().lower() in SUSTAIN_ITEM_NAMES
+
+        vamps = [e["champion"] for e in enemies for i in e["items"] if is_sustain_item(i)]
         if len(vamps) >= LIFESTEAL_ITEMS or (healers and game.get("game_time", 0) >= HEALER_MIN_TIME):
             who = ", ".join(dict.fromkeys(healers + vamps))
             item = suggest(dd.item_antiheal) or _cheap_antiheal(my_damage, owned)

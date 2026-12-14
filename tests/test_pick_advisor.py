@@ -46,17 +46,17 @@ def test_score_uses_lane_matchup_needs_and_mastery():
     lux = score_candidate("Lux", {"winrate": 51.0, "tier": "A"}, {"opponent": "Zed", "winrate": 55.0, "games": 900},
                           {"ap": True})
     assert "55.0% vs Zed" in lux["reasons"] and "tu equipo no tiene daño AP" in lux["reasons"]
-    # Con 900 partidas el matchup se acerca un poco a su winrate habitual: (900*55 + 300*51) / 1200 = 54
-    assert lux["lane_wr"] == 54.0
-    assert lux["breakdown"] == {"meta": 1.0, "matchup": 4.5, "team": 1.5}   # el rival de línea pesa x1.5
-    assert lux["score"] == 7.0
+    # Con 900 partidas el matchup se acerca un poco al esperado (51.0): (900*55 + 300*51) / 1200 = 54.0 -> delta = +3.0
+    assert lux["lane_wr"] == 54.0 and lux["lane_delta"] == 3.0
+    assert lux["breakdown"] == {"meta": 1.0, "matchup": 2.7, "team": 1.5}   # 3.0 * 0.9 sin doble conteo del WR base
+    assert lux["score"] == 5.2
     # Pocas partidas en el matchup: no cuenta
     malph = score_candidate("Malphite", {"winrate": 50.0}, {"opponent": "Zed", "winrate": 60.0, "games": 30}, {})
     assert malph["score"] == 0.0 and malph["lane_wr"] is None
     pool = score_candidate("Jinx", None, None, {}, mastery_points=200000, use_mastery=True)
     assert pool["reasons"][0] == "200k de maestría" and "poco jugado en este rol" in pool["reasons"]
     # Fuera de su rol habitual, tu maestría cuenta menos (es del campeón, no del rol)
-    assert pool["breakdown"] == {"meta": -3.0, "you": round(min(4.0, math.log10(201) * 1.6) * 0.3, 1)}
+    assert pool["breakdown"] == {"meta": -3.0, "you": round(min(2.5, math.log10(201) * 1.0) * 0.3, 1)}
 
 
 def test_niche_picks_count_less():
@@ -70,6 +70,23 @@ def test_niche_picks_count_less():
 def test_team_needs():
     assert team_needs([238, 222]) == {"ap": True, "ad": False, "tank": False}   # Zed + Jinx: sin AP
     assert team_needs([99]) == {"ap": False, "ad": False, "tank": False}        # muy pronto para saber
+    # Wukong (Fighter + Tank) ya cuenta como frontline para no pedir tanque de más
+    assert team_needs([238, 222, 62])["tank"] is False
+
+
+def test_score_does_not_invert_base_winrate():
+    # Un campeón estrictamente mejor (54% base y 53% vs rival) debe puntuar más que uno débil (47% base y 52% vs rival)
+    weak = score_candidate("Lux", {"winrate": 47.0, "pickrate": 5.0},
+                           {"opponent": "Zed", "winrate": 52.0, "games": 5000}, {})
+    strong = score_candidate("Lux", {"winrate": 54.0, "pickrate": 5.0},
+                             {"opponent": "Zed", "winrate": 53.0, "games": 5000}, {})
+    assert strong["score"] > weak["score"]
+    # Y un hard counter (48.5% base, 54.5% vs rival) sigue superando a un meta parejo (52.5% base, 50.5% vs rival)
+    counter = score_candidate("Malphite", {"winrate": 48.5, "pickrate": 5.0},
+                              {"opponent": "Zed", "winrate": 54.5, "games": 5000}, {})
+    even_meta = score_candidate("Lux", {"winrate": 52.5, "pickrate": 5.0},
+                                {"opponent": "Zed", "winrate": 50.5, "games": 5000}, {})
+    assert counter["score"] > even_meta["score"]
 
 
 class FakeLCU:
@@ -229,3 +246,90 @@ def test_auto_ai_once_per_champ_select_and_previous_kept_while_regenerating():
     api._lcu = SimpleNamespace(get_champ_select_session=lambda: {"gameId": 99})
     fresh = api.get_pick_advice()
     assert fresh.get("ai_previous") is None and api._pick_auto_done is True
+
+
+def test_emerald_plus_even_matchup_is_neutral_and_never_loses_to_missing_data():
+    # Media Esmeralda+ = 51.6%; rival 51.6%, campeón 51.6%, matchup parejo ya desinflado (50.0%, delta2=0.0)
+    even = score_candidate("Lux", {"winrate": 51.6, "pickrate": 6.0},
+                           {"opponent": "Zed", "winrate": 50.0, "games": 3000, "delta2": 0.0}, {},
+                           avg_winrate=51.6, opponent_winrate=51.6)
+    no_data = score_candidate("Lux", {"winrate": 51.6, "pickrate": 6.0}, None, {},
+                              avg_winrate=51.6, opponent_winrate=51.6)
+    assert even["score"] == 0.0 and no_data["score"] == 0.0
+    assert "parejo vs Zed (50.0%)" in even["reasons"]
+    # Un matchup ligeramente favorable (+1.2% delta2) siempre supera a un candidato sin datos
+    winning = score_candidate("Lux", {"winrate": 51.6, "pickrate": 6.0},
+                              {"opponent": "Zed", "winrate": 51.2, "games": 3000, "delta2": 1.2}, {},
+                              avg_winrate=51.6, opponent_winrate=51.6)
+    assert winning["score"] > no_data["score"]
+
+
+def test_mastery_is_damped_against_hard_counter_and_remakes_are_ignored():
+    from pick_advisor import summarize_history
+
+    # Main con 300k maestría y 60% en 20 partidas contra un hard counter brutal (44.5%, delta2=-5.5)
+    main_countered = score_candidate("Lux", {"winrate": 50.5, "pickrate": 6.0},
+                                     {"opponent": "Zed", "winrate": 44.5, "games": 4000, "delta2": -5.5}, {},
+                                     mastery_points=300000, use_mastery=True,
+                                     history={"games": 20, "wins": 12}, avg_winrate=50.5)
+    clean_counter = score_candidate("Malphite", {"winrate": 50.5, "pickrate": 4.0},
+                                    {"opponent": "Zed", "winrate": 53.5, "games": 4000, "delta2": 3.5}, {},
+                                    avg_winrate=50.5)
+    # La maestría se amortigua en hard counters y NO tapa a un counter limpio
+    assert clean_counter["score"] > main_countered["score"]
+    assert main_countered["breakdown"]["you"] < 2.2
+
+    # summarize_history ignora remakes (< 300 s)
+    matches = {"games": {"games": [
+        {"mapId": 11, "queueId": 420, "gameDuration": 185, "participants": [{"championId": 99, "stats": {"win": False}}]},
+        {"mapId": 11, "queueId": 420, "gameDuration": 1800, "participants": [{"championId": 99, "stats": {"win": True}}]},
+    ]}}
+    assert summarize_history(matches, NAMES.get) == {"Lux": {"games": 1, "wins": 1}}
+
+
+def test_pick_angles_separates_1v1_bot_synergy_and_anticomp(monkeypatch):
+    from ddragon import get_ddragon
+    from pick_tactics import build_pick_angles
+
+    # Escenario Support con ADC Jinx aliado y rivales con mucho dash/dive (Zed, Lee Sin, Irelia)
+    cands = [
+        {"champion": "Lulu", "slug": "lulu", "winrate": 51.8, "tier": "S", "score": 3.1, "lane_wr": 51.2,
+         "lane_delta": 0.4, "matchup": {"opponent": "Nautilus", "winrate": 51.2, "games": 2000, "delta": 0.4}},
+        {"champion": "Braum", "slug": "braum", "winrate": 51.2, "tier": "A", "score": 3.8, "lane_wr": 54.0,
+         "lane_delta": 3.2, "matchup": {"opponent": "Nautilus", "winrate": 54.0, "games": 1800, "delta": 3.2}},
+        {"champion": "Poppy", "slug": "poppy", "winrate": 51.0, "tier": "A", "score": 2.4, "lane_wr": 52.0,
+         "lane_delta": 1.2, "matchup": {"opponent": "Nautilus", "winrate": 52.0, "games": 900, "delta": 1.2}},
+    ]
+    before_scores = {c["champion"]: c["score"] for c in cands}
+    allies = [{"role": "bottom", "champion": "Jinx", "is_me": False, "hover_id": 0},
+              {"role": "support", "champion": None, "is_me": True, "hover_id": 0}]
+    angles = build_pick_angles(
+        role="support",
+        lane_mode="counter",
+        lane_opponent={"champion": "Nautilus", "inferred": True},
+        allies=allies,
+        enemies=["Zed", "Lee Sin", "Irelia", "Nautilus"],
+        needs={},
+        lane_list=[cands[1], cands[2], cands[0]],
+        candidates=cands,
+        dd=get_ddragon(),
+    )
+    by_kind = {a["kind"]: a for a in angles}
+    assert set(by_kind) == {"lane", "synergy", "utility"}
+    assert by_kind["lane"]["champion"] == "Braum"             # mejor 1v1 puro vs Nautilus
+    assert by_kind["synergy"]["champion"] == "Lulu"           # dúo 2v2 con Jinx
+    assert "Jinx" in by_kind["synergy"]["reason"]
+    assert by_kind["utility"]["champion"] == "Poppy"          # anti-dash + anti-dive contra Zed/Lee/Irelia
+    assert "Zed" in by_kind["utility"]["reason"]
+    # Nunca modifica ni pisa las puntuaciones estadísticas de ningún candidato
+    assert {c["champion"]: c["score"] for c in cands} == before_scores
+
+    # La IA también puede elegir un campeón que llegó por enfoque táctico aunque no estuviera en meta/lane/pool
+    svc, calls = fake_gemini(monkeypatch, {
+        "best": {"champion": "Poppy", "reason": "frena los dashes"},
+        "summary": "s", "meta": [], "pool": [],
+    })
+    res = svc.suggest_picks({**ADVICE, "angles": angles})
+    assert res["best"]["champion"] == "Poppy"
+    assert "Enfoques tácticos detectados" in calls[0]["contents"]
+    assert "Sinergia 2v2" in calls[0]["contents"]

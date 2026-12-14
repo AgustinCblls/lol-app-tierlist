@@ -142,3 +142,46 @@
 .pk-ban img { width: 34px; height: 34px; border-radius: 6px; filter: grayscale(0.35); }
 .pk-ban-group { font-size: 11px; font-weight: 700; color: #fca5a5; margin: 8px 0 6px; }
 @media (max-width: 760px) { .pk-ban-list { grid-template-columns: 1fr; } }
+
+/* Enfoques tácticos separados (1v1 / blind, sinergia 2v2 o equipo, anti-comp rival) */
+.pk-angles-section { margin-bottom: 12px; }
+.pk-angles {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 10px;
+}
+.pk-angle-card {
+    background: rgba(15, 23, 42, 0.75);
+    border: 1px solid #243249;
+    border-radius: 9px;
+    padding: 8px 10px;
+    cursor: pointer;
+    transition: border-color 0.15s, transform 0.12s;
+    min-width: 0;
+}
+.pk-angle-card:hover { border-color: #38bdf8; transform: translateY(-1px); }
+.pk-angle-card:hover .pk-hover-btn { opacity: 1; }
+.pk-angle-lane { border-left: 3px solid #38bdf8; }
+.pk-angle-synergy { border-left: 3px solid #22c55e; }
+.pk-angle-utility { border-left: 3px solid #c084fc; }
+.pk-angle-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 6px;
+}
+.pk-angle-badge {
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.3px;
+    text-transform: uppercase;
+    color: #94a3b8;
+}
+.pk-angle-lane .pk-angle-badge { color: #7dd3fc; }
+.pk-angle-synergy .pk-angle-badge { color: #86efac; }
+.pk-angle-utility .pk-angle-badge { color: #d8b4fe; }
+.pk-angle-main { display: flex; gap: 9px; align-items: flex-start; }
+.pk-angle-main img { width: 38px; height: 38px; border-radius: 7px; flex-shrink: 0; }
+.pk-angle-info { min-width: 0; flex: 1; }
+.pk-angle-reason { font-size: 11px; color: #cbd5e1; margin-top: 2px; line-height: 1.35; }

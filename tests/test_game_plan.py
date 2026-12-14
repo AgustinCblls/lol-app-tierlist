@@ -686,3 +686,45 @@ def test_known_format_is_saved_without_network(monkeypatch):
     assert result == {"ok": True, "provider": "claude", "checked": False}
     store2, _ = key_store(monkeypatch, {"claude": None, "gemini": None})
     assert GamePlanService().save_key("formato-raro-" + "x" * 30)["ok"] is False
+
+
+def test_claude_request_enables_ephemeral_prompt_caching(service):
+    assert service.get_plan(scout())["status"] == "ok"
+    system_blocks = service.fake.calls[0]["system"]
+    assert isinstance(system_blocks, list) and len(system_blocks) == 1
+    assert system_blocks[0]["type"] == "text"
+    assert system_blocks[0]["cache_control"] == {"type": "ephemeral"}
+    assert "League of Legends" in system_blocks[0]["text"]
+
+
+def test_switching_model_invalidates_plan_cache(monkeypatch):
+    no_env_keys(monkeypatch)
+    store = {"anthropic_api_key": "sk-ant-test", "claude_model": "claude-haiku-5-5"}
+    monkeypatch.setattr(game_plan, "get_setting", lambda key, default=None: store.get(key, default))
+    svc = GamePlanService()
+    fake = FakeMessages(fake_response())
+    monkeypatch.setattr(svc, "_get_client", lambda provider: SimpleNamespace(beta=SimpleNamespace(messages=fake)))
+
+    first = svc.get_plan(scout())
+    assert first["status"] == "ok" and first["cached"] is False
+    # Mismo modelo -> usa caché
+    assert svc.get_plan(scout())["cached"] is True
+    assert len(fake.calls) == 1
+
+    # Cambiar de modelo -> no debe devolver el plan cacheado del modelo anterior
+    store["claude_model"] = "claude-opus-5-5"
+    second = svc.get_plan(scout())
+    assert second["status"] == "ok" and second["cached"] is False
+    assert len(fake.calls) == 2
+    assert [c["model"] for c in fake.calls] == ["claude-haiku-5-5", "claude-opus-5-5"]
+
+
+def test_aram_mode_adds_context_to_prompt_and_differentiates_cache_key(service):
+    s_sr = scout()
+    s_aram = {**scout(), "game_mode": "ARAM"}
+    ctx_sr = service.build_context(s_sr)
+    ctx_aram = service.build_context(s_aram)
+    assert service.cache_key(ctx_aram) != service.cache_key(ctx_sr)
+    prompt_aram = service.format_prompt(ctx_aram)
+    assert "ARAM" in prompt_aram and "sin jungla" in prompt_aram
+    assert "ARAM" not in service.format_prompt(ctx_sr)

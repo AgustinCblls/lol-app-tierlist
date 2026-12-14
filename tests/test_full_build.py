@@ -230,3 +230,54 @@ def test_lolalytics_item_table(fake_ddragon):
     assert [(i["id"], i["pick"], i["wr"]) for i in table] == [(3075, 70.1, 55.2), (3190, 65.7, 54.0), (3876, 58.7, 54.6)]
     assert table[1]["name"] == "Locket of the Iron Solari" and table[1]["games"] == 40216
     assert LolalyticsClient._item_table(None, {}) == []
+
+
+def test_exclusive_item_groups_and_cassiopeia_no_boots(fake_ddragon):
+    fake_ddragon._data["items"][3135] = {"name": "Void Staff", "purchasable": True, "sr": True, "complete": True,
+                                         "gold": 3000, "tags": ["SpellDamage"]}
+    fake_ddragon._data["items"][3137] = {"name": "Cryptbloom", "purchasable": True, "sr": True, "complete": True,
+                                         "gold": 2850, "tags": ["SpellDamage"]}
+    fake_ddragon._data["items"][3053] = {"name": "Sterak's Gage", "purchasable": True, "sr": True, "complete": True,
+                                         "gold": 3200, "tags": ["Health", "Damage"]}
+    fake_ddragon._data["items"][3156] = {"name": "Maw of Malmortius", "purchasable": True, "sr": True, "complete": True,
+                                         "gold": 3100, "tags": ["Damage", "SpellBlock"]}
+
+    # Dos objetos exclusivos de penetración mágica en build_order: solo entra el primero
+    raw = {
+        "starting": [], "skills": {"order": "QWE", "reason": ""},
+        "build_order": [{"name": "Void Staff", "reason": "a"}, {"name": "Cryptbloom", "reason": "b"},
+                        {"name": "Sorcerer's Shoes", "reason": "c"}],
+        "situational": [
+            {"name": "Cryptbloom", "reason": "más curación en TF", "replaces": "Void Staff"},
+            {"name": "Zhonya's Hourglass", "reason": "contra Zed", "replaces": "Void Staff"},
+        ],
+    }
+    mage = {"champion": "Lux", "role": "middle", "damage": "ap"}
+    items = GamePlanService.resolve_items(raw, None, None, mage)
+    assert names(items["core"]) == ["Void Staff"]
+    # Cryptbloom SÍ vale como situacional porque reemplaza a Void Staff
+    assert "Cryptbloom" in names(items["situational"])
+
+    # Dos situacionales exclusivos entre sí (Sterak's y Maw) son alternativas válidas cuando ninguno está en la build
+    raw_alt = {
+        "starting": [], "skills": {"order": "QWE", "reason": ""},
+        "build_order": [{"name": "Plated Steelcaps", "reason": "a"}, {"name": "Blade of The Ruined King", "reason": "b"}],
+        "situational": [
+            {"name": "Sterak's Gage", "reason": "anti-burst AD", "replaces": "Blade of The Ruined King"},
+            {"name": "Maw of Malmortius", "reason": "anti-burst AP", "replaces": "Blade of The Ruined King"},
+        ],
+    }
+    bruiser = {"champion": "Wukong", "role": "top", "damage": "ad"}
+    alt_items = GamePlanService.resolve_items(raw_alt, None, None, bruiser)
+    assert names(alt_items["situational"]) == ["Sterak's Gage", "Maw of Malmortius"]
+
+    # Cassiopeia nunca recibe botas (ni de la IA ni del relleno de Lolalytics)
+    cass = {"champion": "Cassiopeia", "role": "middle", "damage": "ap"}
+    cass_base = {"starting": [], "core": ["Sorcerer's Shoes", "Liandry's Torment"], "skills": ["E", "Q", "W"], "pool": []}
+    cass_items = GamePlanService.resolve_items(
+        {"starting": [], "skills": {"order": "EQW", "reason": ""},
+         "build_order": [{"name": "Sorcerer's Shoes", "reason": "x"}, {"name": "Liandry's Torment", "reason": "y"}],
+         "situational": []},
+        cass_base, None, cass,
+    )
+    assert cass_items["boots"] is None and names(cass_items["core"]) == ["Liandry's Torment"]

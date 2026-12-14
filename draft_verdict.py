@@ -85,12 +85,17 @@ def composition(team: List[Dict[str, Any]]) -> Dict[str, Any]:
     dd = get_ddragon()
     types = [dd.damage_type(p["champion_id"]) for p in team]
     counts = {k: types.count(k) for k in ("ad", "ap", "tank")}
-    dealers = counts["ad"] + counts["ap"]
+    frontline = sum(1 for p in team if dd.is_frontline(p["champion_id"]))
+    # Enchanters (Soraka, Lulu, Milio...) no evitan que un equipo 4-AD sea prácticamente todo daño físico
+    ap_carries = sum(1 for p, t in zip(team, types) if t == "ap" and not dd.is_enchanter(p["champion_id"]))
+    ad_carries = counts["ad"]
+    dealers = ad_carries + ap_carries
     return {
         **counts,
-        "no_frontline": counts["tank"] == 0,
+        "frontline": frontline,
+        "no_frontline": frontline == 0,
         # Casi todo el daño de un tipo: al rival le basta con armadura o con resistencia mágica
-        "mono_damage": "ad" if dealers >= 3 and counts["ap"] == 0 else ("ap" if dealers >= 3 and counts["ad"] == 0 else None),
+        "mono_damage": "ad" if dealers >= 3 and ap_carries == 0 else ("ap" if dealers >= 3 and ad_carries == 0 else None),
         "summary": f"{counts['ad']} AD · {counts['ap']} AP · {counts['tank']} tanque{'s' if counts['tank'] != 1 else ''}",
     }
 

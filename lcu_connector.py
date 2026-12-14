@@ -8,6 +8,7 @@ import threading
 import requests
 import urllib3
 from typing import Optional, Dict, Any, List, Callable, Tuple, Iterable
+from cache import TTLCache
 from ddragon import get_ddragon
 from roles import normalize_lane
 
@@ -53,15 +54,26 @@ def parse_champ_select_status(session: Dict[str, Any], champion_name: Callable[[
     role = (me.get("assignedPosition") or "").lower()
     role = normalize_lane(role) or role or "all"
 
-    # Fijado (lock-in): en draft la acción propia de pick queda completed; en ARAM/Blind championId > 0 de inmediato
-    is_locked = champ_id > 0
-    for action_group in session.get("actions", []):
-        for action in action_group:
-            if action.get("actorCellId") == local_cell_id and action.get("type") == "pick" and action.get("completed"):
-                is_locked = True
-                champ_id = action.get("championId", champ_id)
+    # En draft (con acciones de pick propias): solo está fijado cuando la acción de pick está completed.
+    # Un hover durante tu turno rellena me["championId"] pero mantiene completed=False.
+    # Tras un intercambio de campeón (trade), me["championId"] refleja el campeón recibido mientras la
+    # acción histórica conserva el que cediste: siempre priorizamos me["championId"] si > 0.
+    my_pick_actions = [
+        action
+        for action_group in session.get("actions") or []
+        for action in action_group
+        if action.get("actorCellId") == local_cell_id and action.get("type") == "pick"
+    ]
+    if my_pick_actions:
+        completed_pick = next((a for a in my_pick_actions if a.get("completed")), None)
+        is_locked = completed_pick is not None
+        if is_locked and not champ_id:
+            champ_id = completed_pick.get("championId", 0) or 0
+    else:
+        # Sin acciones de pick propias (ARAM / Blind): championId > 0 ya es el campeón fijado
+        is_locked = champ_id > 0
 
-    target_id = champ_id if is_locked else pick_intent
+    target_id = champ_id if champ_id else pick_intent
     return {
         "in_champ_select": True,
         "cell_id": local_cell_id,
@@ -166,6 +178,8 @@ class LCUConnector:
         r"D:\Riot Games\League of Legends",
         r"E:\Riot Games\League of Legends",
     ]
+    # Tiempo mínimo entre escaneos completos de procesos del SO cuando el cliente está cerrado
+    PROCESS_SCAN_COOLDOWN = 15.0
 
     def __init__(self, custom_path: Optional[str] = None):
         self.client_path = custom_path
@@ -174,6 +188,13 @@ class LCUConnector:
         self.password: Optional[str] = None
         self.protocol: str = "https"
         self.session: Optional[requests.Session] = None
+        # Serializa los ciclos GET -> PUT de Item Sets para evitar que dos inyecciones se pisen
+        self._item_sets_lock = threading.Lock()
+        # Evita escanear todos los procesos de Windows cada pocos segundos si el cliente está cerrado
+        self._process_scan_lock = threading.Lock()
+        self._last_process_scan: float = 0.0
+        # Las partidas terminadas (/lol-match-history/v1/games/{id}) no cambian: se cachean en memoria
+        self._match_details_cache = TTLCache(ttl_seconds=6 * 3600, max_entries=100)
         # Catálogo de campeones de Data Dragon (se actualiza solo cuando sale un parche)
         self._ddragon = get_ddragon()
 
@@ -197,11 +218,13 @@ class LCUConnector:
         """
         if psutil is None:
             return None
-        for proc in psutil.process_iter(["name", "cmdline"]):
+        # Pedir solo 'name' en la enumeración y leer cmdline únicamente del proceso del cliente
+        # ahorra abrir handles y leer memoria PEB del resto de procesos de Windows.
+        for proc in psutil.process_iter(["name"]):
             try:
                 if (proc.info.get("name") or "").lower() != "leagueclientux.exe":
                     continue
-                for arg in proc.info.get("cmdline") or []:
+                for arg in proc.cmdline() or []:
                     if arg.startswith("--install-directory="):
                         folder = arg.split("=", 1)[1].strip('"')
                         if os.path.isdir(folder):
@@ -211,15 +234,31 @@ class LCUConnector:
         return None
 
     def find_lockfile(self) -> Optional[str]:
-        """Busca el lockfile: carpeta ya conocida, luego el proceso del cliente y por último rutas habituales."""
+        """
+        Busca el lockfile por orden de coste:
+        1. Carpeta ya conocida (client_path)
+        2. Rutas habituales en disco (comprobación instantánea)
+        3. Escaneo de LeagueClientUx.exe (con cooldown para no saturar CPU con el cliente cerrado)
+        """
         if self.client_path:
             lock_path = os.path.join(self.client_path, "lockfile")
             if os.path.isfile(lock_path):
                 return lock_path
 
-        for folder in [self.find_install_dir_from_process(), *self.DEFAULT_PATHS]:
-            if not folder:
-                continue
+        for folder in self.DEFAULT_PATHS:
+            lock_path = os.path.join(folder, "lockfile")
+            if os.path.isfile(lock_path):
+                self.client_path = folder
+                return lock_path
+
+        now = time.monotonic()
+        with self._process_scan_lock:
+            if self._last_process_scan and (now - self._last_process_scan) < self.PROCESS_SCAN_COOLDOWN:
+                return None
+            self._last_process_scan = now
+
+        folder = self.find_install_dir_from_process()
+        if folder:
             lock_path = os.path.join(folder, "lockfile")
             if os.path.isfile(lock_path):
                 self.client_path = folder  # recordar la carpeta para no volver a escanear procesos
@@ -291,6 +330,8 @@ class LCUConnector:
                     self._reset_session()
                     continue
                 if res.status_code in (200, 201):
+                    if not res.content or not res.content.strip():
+                        return True
                     return res.json()
                 elif res.status_code == 204:
                     return True
@@ -308,6 +349,23 @@ class LCUConnector:
     def get_champ_select_session(self) -> Optional[Dict[str, Any]]:
         """Obtiene los datos de la seleccion de campeon en curso."""
         return self.request("GET", "/lol-champ-select/v1/session")
+
+    def get_match_details(self, game_id: Any) -> Optional[Dict[str, Any]]:
+        """
+        Detalle completo (los 10 jugadores) de una partida terminada desde el cliente local.
+        El listado /matches solo trae al jugador consultado; este endpoint trae ambos equipos.
+        """
+        if not game_id:
+            return None
+        key = str(game_id)
+        cached = self._match_details_cache.get(key)
+        if cached is not None:
+            return cached
+        data = self.request("GET", f"/lol-match-history/v1/games/{game_id}")
+        if isinstance(data, dict) and data.get("participants"):
+            self._match_details_cache.set(key, data)
+            return data
+        return None
 
     def get_platform_id(self) -> Optional[str]:
         """Plataforma de la Riot API ('la2', 'euw1'...) según la región del cliente conectado."""
@@ -349,8 +407,11 @@ class LCUConnector:
             "current": True
         }
 
-        # 1. Si ya existe una pagina creada por nuestra app, la actualizamos
-        existing_app_page = next((p for p in editable_pages if p.get("name", "").startswith("Lolalytics")), None)
+        # 1. Si ya existe una pagina creada por nuestra app (Lolalytics o IA), la reutilizamos
+        existing_app_page = next(
+            (p for p in editable_pages if str(p.get("name", "")).startswith(("Lolalytics", "IA:"))),
+            None,
+        )
         if existing_app_page:
             page_id = existing_app_page["id"]
             res = self.request("PUT", f"/lol-perks/v1/pages/{page_id}", json=payload)
@@ -500,14 +561,12 @@ class LCUConnector:
                 summoner = self.get_current_summoner()
                 if summoner and summoner.get("summonerId"):
                     sum_id = summoner["summonerId"]
-                    existing = self.request("GET", f"/lol-item-sets/v1/item-sets/{sum_id}/sets") or {"itemSets": []}
-                    # Solo los sets de este campeón: "Lolalytics - Vi" no debe borrar los de Viego o Viktor
                     own_title = f"Lolalytics - {champion_name}"
-                    sets_list = [s for s in existing.get("itemSets", [])
-                                 if s.get("title", "") != own_title and not s.get("title", "").startswith(own_title + " (")]
-                    sets_list.extend(created_sets)
-                    existing["itemSets"] = sets_list
-                    ok = bool(self.request("PUT", f"/lol-item-sets/v1/item-sets/{sum_id}/sets", json=existing))
+                    ok = self._replace_item_sets(
+                        sum_id,
+                        lambda s: s.get("title", "") != own_title and not s.get("title", "").startswith(own_title + " ("),
+                        created_sets,
+                    )
             except Exception as e:
                 log.error("Error sincronizando Item Sets vía LCU API: %s", e)
 
@@ -518,11 +577,33 @@ class LCUConnector:
             log.warning(f"Error al inyectar Item Sets: {e}")
             return False
 
+    def _replace_item_sets(self, sum_id: Any, keep: Callable[[Dict[str, Any]], bool],
+                           new_sets: List[Dict[str, Any]]) -> bool:
+        """
+        Reemplaza solo los sets filtrados por `keep` manteniendo intactos los del usuario.
+        Si el GET falla (cliente ocupado, timeout, error 5xx), se aborta en vez de enviar
+        una lista vacía que borraría los Item Sets personalizados del jugador.
+        """
+        endpoint = f"/lol-item-sets/v1/item-sets/{sum_id}/sets"
+        with self._item_sets_lock:
+            existing = self.request("GET", endpoint)
+            if not isinstance(existing, dict):
+                log.warning("No se pudieron leer los Item Sets existentes; se cancela para no borrar los del usuario.")
+                return False
+            current_sets = existing.get("itemSets")
+            if current_sets is None:
+                current_sets = []
+            elif not isinstance(current_sets, list):
+                log.warning("Formato inesperado en Item Sets existentes; se cancela el guardado.")
+                return False
+            updated = {**existing, "itemSets": [s for s in current_sets if isinstance(s, dict) and keep(s)] + list(new_sets)}
+            return bool(self.request("PUT", endpoint, json=updated))
+
     def inject_custom_item_set(self, champion_name: str, champion_id: int, title_prefix: str,
                                title: str, blocks: List[Dict[str, Any]]) -> bool:
         """
         Inyecta un Item Set propio (por ejemplo, la build de la IA). Reemplaza los sets anteriores
-        de ese campeón que empiecen por title_prefix y no toca ningún otro.
+        de ese campeón que correspondan a title_prefix y no toca ningún otro.
         """
         blocks = [b for b in blocks if b.get("items")]
         if not blocks:
@@ -544,10 +625,12 @@ class LCUConnector:
             if not summoner or not summoner.get("summonerId"):
                 return False
             sum_id = summoner["summonerId"]
-            existing = self.request("GET", f"/lol-item-sets/v1/item-sets/{sum_id}/sets") or {"itemSets": []}
-            existing["itemSets"] = [s for s in existing.get("itemSets", [])
-                                    if not str(s.get("title", "")).startswith(title_prefix)] + [item_set]
-            ok = bool(self.request("PUT", f"/lol-item-sets/v1/item-sets/{sum_id}/sets", json=existing))
+            # Límite de palabra tras el prefijo: "IA - Vi" no debe borrar "IA - Viego" ni "IA - Viktor"
+            def keep_set(s: Dict[str, Any]) -> bool:
+                t = str(s.get("title", ""))
+                return t != title_prefix and not t.startswith(title_prefix + " ")
+
+            ok = self._replace_item_sets(sum_id, keep_set, [item_set])
             if ok:
                 log.info("Item Set «%s» inyectado", title)
             return ok

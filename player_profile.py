@@ -4,6 +4,8 @@ Sin red ni estado: se prueban con datos de ejemplo en tests/.
 """
 from typing import Any, Callable, Dict, List, Optional
 
+from roles import resolve_match_lane
+
 UNRANKED = {"tier": "UNRANKED", "division": "", "lp": 0, "wins": 0, "losses": 0, "winrate": 0.0}
 
 
@@ -57,6 +59,33 @@ def parse_riot_rank(entries: Optional[List[Dict[str, Any]]]) -> Dict[str, Any]:
     return dict(UNRANKED)
 
 
+def find_local_participant(game: Dict[str, Any], puuid: str,
+                           fallback_pid: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """
+    Localiza al jugador en una partida del LCU (tanto en el resumen de 1 participante como en el
+    detalle completo de 10). En el LCU el puuid vive en participantIdentities, no en participants.
+    """
+    participants = game.get("participants") or []
+    if not participants:
+        return None
+    if puuid:
+        ident = next((i for i in game.get("participantIdentities") or []
+                      if (i.get("player") or {}).get("puuid") == puuid), None)
+        if ident and ident.get("participantId") is not None:
+            pid = ident["participantId"]
+            match = next((p for p in participants if p.get("participantId") == pid), None)
+            if match is not None:
+                return match
+        direct = next((p for p in participants if p.get("puuid") == puuid), None)
+        if direct is not None:
+            return direct
+    if fallback_pid is not None:
+        match = next((p for p in participants if p.get("participantId") == fallback_pid), None)
+        if match is not None:
+            return match
+    return participants[0] if len(participants) == 1 else None
+
+
 def parse_lcu_match_history(matches_data: Optional[Dict[str, Any]],
                             champion_name: Callable[[int], Optional[str]],
                             limit: int = 15) -> List[Dict[str, Any]]:
@@ -77,7 +106,7 @@ def parse_lcu_match_history(matches_data: Optional[Dict[str, Any]],
             "assists": stats.get("assists", 0),
             "champion_name": champion_name(champ_id) or f"Champ {champ_id}",
             "champion_id": champ_id,
-            "role": (p.get("timeline", {}).get("lane") or "").lower(),
+            "role": resolve_match_lane(p) or "",
         })
     return recent
 
@@ -94,7 +123,7 @@ def parse_riot_match(match: Optional[Dict[str, Any]], puuid: str) -> Optional[Di
                 "assists": part.get("assists", 0),
                 "champion_name": part.get("championName", f"Champ {c_id}"),
                 "champion_id": c_id,
-                "role": (part.get("teamPosition") or "").lower(),
+                "role": resolve_match_lane(part) or "",
             }
     return None
 

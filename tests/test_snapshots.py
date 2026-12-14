@@ -16,6 +16,20 @@ def test_snapshot_roundtrip_and_update(tmp_path):
     assert SnapshotStore("demo", directory=str(tmp_path)).load() is None
 
 
+def test_snapshot_update_is_atomic_and_isolated(tmp_path):
+    store = SnapshotStore("atomic", directory=str(tmp_path))
+    store.save({"a": 1})
+    loaded = store.load()
+    loaded["data"]["mutated"] = True
+    # Mutar el dict devuelto por load() no altera la memoria interna del store
+    assert "mutated" not in store.load()["data"]
+    # Un update no serializable no corrompe ni el disco ni la memoria
+    store.update(bad=object())
+    assert store.load()["data"] == {"a": 1}
+    assert SnapshotStore("atomic", directory=str(tmp_path)).load()["data"] == {"a": 1}
+    assert not (tmp_path / "atomic.json.tmp").exists()
+
+
 def make_api(tmp_path, profile=None, scout=None, plan=None):
     """AppAPI sin hilos ni atajo global, con servicios simulados."""
     api = app_gui.AppAPI.__new__(app_gui.AppAPI)
