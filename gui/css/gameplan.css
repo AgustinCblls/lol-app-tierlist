@@ -338,3 +338,104 @@
 @media (max-width: 760px) {
     .gp-summary, .gp-new-grid { grid-template-columns: 1fr; }
 }
+
+/* El resumen comparte datos con las demás vistas. No hace falta otra consulta al cambiar. */
+.gp-header, .gp-actions, .gp-build-header { flex-wrap: wrap; }
+.gp-actions { max-width: 100%; align-items: center; }
+.gp-view-switch { flex-wrap: wrap; }
+.gp-view-switch button:hover { color: white; background: #393363; }
+.gp-view-switch button:focus-visible { outline: 2px solid #93c5fd; outline-offset: -3px; }
+.gp-cue, .gp-quick { background: #10182b; border: 1px solid #2e3a55; border-radius: 9px; padding: 12px; margin-top: 10px; }
+.gp-cue, .gp-quick-head, .gp-route, .gp-quick-item { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.gp-cue { border-left: 3px solid #38bdf8; line-height: 1.5; }
+.gp-cue strong { color: #7dd3fc; }
+.gp-cue-body { flex: 1 1 250px; }
+.gp-early { margin-top: 5px; color: #bac9dd; }
+.gp-early summary { color: #fcd34d; cursor: pointer; font-size: 12px; }
+.gp-cue, .gp-quick { font-size: 13px; color: #e2e8f0; }
+.gp-quick-head span { color: #a5b4fc; }
+.gp-quick-head b { color: #e0e7ff; margin-left: 5px; }
+.gp-quick-head button { margin-left: auto; }
+.gp-route { margin-top: 9px; color: #64748b; gap: 7px; }
+.gp-quick-item { gap: 6px; font-size: 12px; font-weight: 600; color: #e2e8f0; flex-wrap: nowrap; }
+.gp-quick-item img { border-radius: 6px; width: 29px; height: 29px; }
+.gp-phase[aria-current] { background: #192b46; box-shadow: inset 0 0 0 1px #38bdf8; }
+.gp-phase[aria-current] .gp-phase-time { color: #7dd3fc; }
+.gp-new-grid.no-chart { grid-template-columns: 1fr; }
+.dv-tactics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); gap: 6px 14px; margin-top: 8px; }
+.dv-tactics strong { display: block; margin-bottom: 2px; color: #c7d2fe; }
+.last-game-note > div { flex: 1; line-height: 1.5; }
+.last-game-note small { display: block; color: #b6c8de; font-size: 12px; }
+.compact .gp-cue button, .compact .gp-quick button { display: none; }
+@media (max-width: 980px) {
+    .gp-new-grid { grid-template-columns: 1fr; }
+    .gp-power { max-width: 260px; }
+    .gp-build-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Información para decidir durante la partida */
+.gp-priorities { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr)); gap:9px; margin-top:12px; }
+.gp-priority, .gp-review { border:1px solid #303d59; border-radius:10px; background:#10182b; padding:12px; font-size:13px; color:#e2e8f0; line-height:1.5; }
+.gp-priority>div, .gp-recovered { display:flex; gap:10px; align-items:center; }
+.gp-priority small, .gp-review small { display:block; font-size:10px; letter-spacing:.65px; text-transform:uppercase; font-weight:750; color:#fda4af; }
+.gp-priority.ally small, .gp-review small { color:#5eead4; }
+.gp-priority p, .gp-review p { margin:7px 0 0; font-size:12px; color:#cbd5e1; }
+.gp-combo, .gp-inventory { padding:10px 12px; background:#102432; border-left:3px solid #2dd4bf; border-radius:7px; color:#e2e8f0; margin:10px 0; font-size:13px; line-height:1.5; }
+.gp-combo b { color:#5eead4; margin-right:8px; }
+.gp-memory, .gp-review .gp-memory { margin:10px 0 0; font-size:12px; color:#a5b4cf; }
+.gp-bill { display:inline-block; padding:4px 8px; font-size:11px; color:#fcd34d; background:#30291b; border-radius:6px; margin-left:6px; }
+.gp-timing { color:#bfdbfe; margin-top:3px; }
+.gp-stats { display:flex; gap:5px; flex-wrap:wrap; align-items:center; margin-top:6px; }
+.gp-stats span, .gp-stats b { padding:2px 6px; border-radius:5px; background:#1e304a; color:#c4d7f6; font-size:11px; }
+.gp-stats b { background:#372339; color:#fecdd3; }
+.gp-verified { display:block; margin:4px 0; color:#5eead4; font-size:11px; }
+.gp-order-row, .gp-build-row { padding:8px 0; border-bottom:1px solid #243148; }
+.gp-order-row:last-child { border-bottom:0; }
+.gp-order-row>div, .gp-build-row>div { min-width:0; }
+.gp-build-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:22px; }
+.gp-change { white-space:normal; overflow-wrap:anywhere; }
+.gp-review { margin-top:12px; }
+.gp-review p + small { margin-top:10px; }
+.gp-review-toggle { margin-top:12px; }
+.gp-review-toggle summary { cursor:pointer; color:#a5f3fc; }
+.gp-recovered { align-items:flex-start; flex-direction:column; border-style:dashed; }
+.gp-recovered small { color:#fcd34d; }
+.last-game-note { flex-wrap:wrap; }
+#gameComparison:not(:empty) { margin-top:10px; }
+.compact .gp-priorities, .compact .gp-memory { display:none; }
+@media(max-width:1050px) { .gp-build-grid { grid-template-columns:minmax(0,1fr); } }
+
+/* Pronóstico desde la perspectiva del equipo aliado. Los símbolos complementan el color. */
+.gp-team-read { color:#f1f5f9; font-weight:600; margin-bottom:4px; }
+.gp-personal { color:#c3d1e5; }
+.gp-personal b { color:#8fddd8; font-size:12px; margin-right:5px; }
+.gp-forecasts { margin:16px 0 4px; min-width:0; }
+.gp-forecast-head,.gp-forecast-key,.gp-forecast-key>span { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.gp-forecast-head { justify-content:space-between; margin-bottom:9px; font-size:14px; color:#f1f5f9; }
+.gp-forecast-key { gap:15px; font-size:12px; color:#cbd5e1; }
+.gp-forecasts table { width:100%; table-layout:fixed; border:1px solid #324261; border-radius:9px; border-spacing:0; overflow:hidden; background:#10182b; }
+.gp-forecasts th,.gp-forecasts td { padding:10px; text-align:left; vertical-align:middle; overflow-wrap:anywhere; font-size:12px; line-height:1.45; color:#dbe6f6; }
+.gp-forecasts th { background:#141e33; font-weight:650; color:#c7d2fe; }
+.gp-forecasts th:first-child { width:18%; }
+.gp-forecasts tr>*+* { border-left:1px solid #24314a; }
+.gp-forecasts tbody tr>* { border-top:1px solid #293753; }
+.gp-forecasts .current { background:#142941; }
+.gp-forecasts thead .current { color:#7dd3fc; box-shadow:inset 0 2px #38bdf8; }
+.gp-duel-title { font-size:12px; font-weight:750; color:#f1f5f9; margin-bottom:3px; }
+.gp-duel { color:#96a6c3; font-weight:500; }
+.gp-duel span:first-child { color:#93c5fd; }
+.gp-duel span:last-child { color:#fda4af; }
+.gp-projection { display:flex; align-items:flex-start; gap:6px; }
+.gp-signal { font-size:14px; font-weight:800; text-align:center; flex:0 0 18px; line-height:18px; border-radius:5px; }
+.gp-signal.ally { color:#6ee7b7; background:#0d3934; }
+.gp-signal.even { color:#fde047; background:#3b3321; }
+.gp-signal.enemy { color:#fda4af; background:#452033; }
+.gp-no-data { color:#94a3b8; }
+@media (max-width:1190px) {
+    .gp-forecasts th,.gp-forecasts td { padding:7px; }
+    .gp-projection { gap:4px; }
+    .gp-new-grid { grid-template-columns:minmax(175px,23%) minmax(0,1fr); }
+}
+@media (max-width:980px) {
+    .gp-new-grid { grid-template-columns:1fr; }
+}

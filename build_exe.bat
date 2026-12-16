@@ -9,6 +9,14 @@ echo.
 
 call "%~dp0setup_env.bat" || (pause & exit /b 1)
 
+rem Si LoLCompanion.exe está abierto, Windows bloquea los archivos .pyd dentro de dist\LoLCompanion
+tasklist /fi "imagename eq LoLCompanion.exe" 2>nul | find /i "LoLCompanion.exe" >nul
+if %ERRORLEVEL% EQU 0 (
+    echo [i] Cerrando instancia abierta de LoLCompanion.exe para poder recompilar...
+    taskkill /f /im LoLCompanion.exe >nul 2>&1
+    timeout /t 2 /nobreak >nul
+)
+
 ".venv\Scripts\python.exe" -m PyInstaller --noconfirm LoLCompanion.spec
 
 if %ERRORLEVEL% EQU 0 (

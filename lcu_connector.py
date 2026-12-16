@@ -394,10 +394,10 @@ class LCUConnector:
         Maneja inteligentemente las paginas existentes para no saturar el limite de paginas.
         """
         pages = self.request("GET", "/lol-perks/v1/pages")
-        if pages is None:
+        if not isinstance(pages, list):
             return False
 
-        editable_pages = [p for p in pages if p.get("isEditable")]
+        editable_pages = [p for p in pages if isinstance(p, dict) and p.get("isEditable")]
 
         payload = {
             "name": page_name,
@@ -407,31 +407,24 @@ class LCUConnector:
             "current": True
         }
 
-        # 1. Si ya existe una pagina creada por nuestra app (Lolalytics o IA), la reutilizamos
-        existing_app_page = next(
-            (p for p in editable_pages if str(p.get("name", "")).startswith(("Lolalytics", "IA:"))),
-            None,
-        )
-        if existing_app_page:
-            page_id = existing_app_page["id"]
-            res = self.request("PUT", f"/lol-perks/v1/pages/{page_id}", json=payload)
-            if res:
-                return True
-
-        # 2. Si no, creamos una nueva sin tocar las paginas personalizadas del usuario
-        res = self.request("POST", "/lol-perks/v1/pages", json=payload)
-        if res:
-            return True
-
-        # 3. Si no se pudo crear (limite de paginas alcanzado), reutilizamos la pagina editable activa.
-        #    Nunca se borran paginas: si el payload es invalido, el PUT tambien falla y no se pierde nada.
-        if editable_pages:
-            active_page = next((p for p in editable_pages if p.get("current")), editable_pages[0])
-            res = self.request("PUT", f"/lol-perks/v1/pages/{active_page['id']}", json=payload)
-            if res:
-                return True
-
-        return False
+        # Nunca usar una página personal como reserva, ni siquiera si se alcanzó el límite.
+        reserved = "LoL Companion"
+        owned = next((p for p in editable_pages if p.get("id") and p.get("name") == reserved), None)
+        if not owned:
+            # Solo nombres exactos generados por las versiones previas, no cualquier prefijo.
+            for page in editable_pages:
+                title = str(page.get("name", ""))
+                if not page.get("id") or not title.startswith(("Lolalytics - ", "IA: ")):
+                    continue
+                champ = title.removeprefix("Lolalytics - ").removeprefix("IA: ").removesuffix(" (ARAM)")
+                if self._ddragon.champion_name(self._ddragon.champion_id(champ)) == champ:
+                    owned = page
+                    break
+        if not owned or owned.get("name") == reserved:
+            payload["name"] = reserved
+        if owned:
+            return bool(self.request("PUT", f"/lol-perks/v1/pages/{owned['id']}", json=payload))
+        return bool(self.request("POST", "/lol-perks/v1/pages", json=payload))
 
     # Bloques situacionales (IDs de Data Dragon). Los que ya no existan en el parche actual se descartan solos.
     SITUATIONAL_BLOCKS = [
@@ -444,16 +437,14 @@ class LCUConnector:
     DEFAULT_START_ITEMS = [1055, 2003]
     TRINKET_ID = 3340
 
-    def _item_entries(self, item_ids: Iterable[Any]) -> List[Dict[str, Any]]:
-        """Entradas de Item Set solo con objetos que existen y se compran en la Grieta en este parche."""
-        seen, entries = set(), []
-        for item_id in item_ids:
-            key = str(item_id)
-            if key in seen or not self._ddragon.item_available(item_id):
-                continue
-            seen.add(key)
-            entries.append({"id": key, "count": 1})
-        return entries
+    def _item_entries(self, item_ids: Iterable[Any], mode: str = "") -> List[Dict[str, Any]]:
+        counts = {}
+        for item in item_ids:
+            key = str(item.get("id") if isinstance(item, dict) else item)
+            if self._ddragon.item_available(key, mode):
+                count = int(item.get("count") or 1) if isinstance(item, dict) else 1
+                counts[key] = counts.get(key, 0) + max(1, count)
+        return [{"id": key, "count": count} for key, count in counts.items()]
 
     def create_item_set_blocks(self, build_data: Dict[str, Any], role_name: str = "") -> List[Dict[str, Any]]:
         """Crea los bloques tácticos (inicio, botas, core, situacionales, consumibles) para una build."""
@@ -462,15 +453,18 @@ class LCUConnector:
         skill_prio = pop.get("skills", {}).get("priority", "Q>W>E")
         role_tag = f" ({role_name})" if role_name else ""
 
-        start_ids = [i["id"] for i in items_data.get("starting", [])] or self.DEFAULT_START_ITEMS
-        core_ids = [i["id"] for i in items_data.get("core", [])]
-
+        aram = role_name.lower() == "aram" or bool(build_data.get("aram"))
+        mode = "ARAM" if aram else ""
+        start = list(items_data.get("starting") or [])
+        if not aram:
+            start = (start or self.DEFAULT_START_ITEMS) + [self.TRINKET_ID]
         blocks = [
-            {"type": f"1. Inicio Recomendado{role_tag} & Visión", "items": self._item_entries(start_ids + [self.TRINKET_ID])},
-            {"type": self.SITUATIONAL_BLOCKS[0][0], "items": self._item_entries(self.SITUATIONAL_BLOCKS[0][1])},
-            {"type": f"3. Core Build{role_tag} (Mayor WR • Max: {skill_prio})", "items": self._item_entries(core_ids)},
+            {"type": f"1. Inicio recomendado{role_tag}", "items": self._item_entries(start, mode)},
+            {"type": self.SITUATIONAL_BLOCKS[0][0], "items": self._item_entries(self.SITUATIONAL_BLOCKS[0][1], mode)},
+            {"type": f"3. Objetos principales{role_tag} (Max: {skill_prio})",
+             "items": self._item_entries(items_data.get("core") or [], mode)},
         ]
-        blocks += [{"type": title, "items": self._item_entries(ids)} for title, ids in self.SITUATIONAL_BLOCKS[1:]]
+        blocks += [{"type": title, "items": self._item_entries(ids, mode)} for title, ids in self.SITUATIONAL_BLOCKS[1:]]
         return [b for b in blocks if b["items"]]
 
     def inject_multi_build_item_sets(self, champion_name: str, champion_id: int, multi_builds: Dict[str, Dict[str, Any]], active_role: str = "") -> bool:
@@ -488,9 +482,13 @@ class LCUConnector:
                 "jungle": "Jungle",
                 "bottom": "ADC",
                 "adc": "ADC",
+                "aram": "ARAM",
                 "primary": "Principal"
             }
 
+            if not multi_builds:
+                return False
+            is_aram = set(multi_builds) == {"aram"}
             created_sets: List[Dict[str, Any]] = []
 
             # 1. Crear un Item Set dedicado para cada rol
@@ -499,10 +497,12 @@ class LCUConnector:
                 is_active = (r_key.lower() == active_role.lower() or r_name.lower() == active_role.lower())
                 blocks = self.create_item_set_blocks(b_data, role_name=r_name)
 
+                if not blocks:
+                    return False
                 created_sets.append({
                     "title": f"Lolalytics - {champion_name} ({r_name})",
                     "associatedChampions": [champion_id] if champion_id else [],
-                    "associatedMaps": [11, 12],
+                    "associatedMaps": [12] if is_aram else [11],
                     "map": "any",
                     "mode": "any",
                     "preferredItemSlots": [],
@@ -523,7 +523,7 @@ class LCUConnector:
                     start_items = items_data.get("starting", [])
                     core_items = items_data.get("core", [])
 
-                    start_ids = [i["id"] for i in start_items] or self.DEFAULT_START_ITEMS
+                    start_ids = start_items or self.DEFAULT_START_ITEMS
                     combined_blocks.append({
                         "type": f"1. Inicio Recomendado ({r_name})",
                         "items": self._item_entries(start_ids + [self.TRINKET_ID])
@@ -545,7 +545,7 @@ class LCUConnector:
                 created_sets.append({
                     "title": f"Lolalytics - {champion_name} (Multi-Rol / Flex)",
                     "associatedChampions": [champion_id] if champion_id else [],
-                    "associatedMaps": [11, 12],
+                    "associatedMaps": [12] if is_aram else [11],
                     "map": "any",
                     "mode": "any",
                     "preferredItemSlots": [],
@@ -564,7 +564,8 @@ class LCUConnector:
                     own_title = f"Lolalytics - {champion_name}"
                     ok = self._replace_item_sets(
                         sum_id,
-                        lambda s: s.get("title", "") != own_title and not s.get("title", "").startswith(own_title + " ("),
+                        lambda s: (s.get("title") == own_title + " (ARAM)") != is_aram or
+                        (s.get("title", "") != own_title and not s.get("title", "").startswith(own_title + " (")),
                         created_sets,
                     )
             except Exception as e:
@@ -591,16 +592,14 @@ class LCUConnector:
                 log.warning("No se pudieron leer los Item Sets existentes; se cancela para no borrar los del usuario.")
                 return False
             current_sets = existing.get("itemSets")
-            if current_sets is None:
-                current_sets = []
-            elif not isinstance(current_sets, list):
+            if not isinstance(current_sets, list) or not all(isinstance(s, dict) for s in current_sets):
                 log.warning("Formato inesperado en Item Sets existentes; se cancela el guardado.")
                 return False
             updated = {**existing, "itemSets": [s for s in current_sets if isinstance(s, dict) and keep(s)] + list(new_sets)}
             return bool(self.request("PUT", endpoint, json=updated))
 
     def inject_custom_item_set(self, champion_name: str, champion_id: int, title_prefix: str,
-                               title: str, blocks: List[Dict[str, Any]]) -> bool:
+                               title: str, blocks: List[Dict[str, Any]], mode: str = "") -> bool:
         """
         Inyecta un Item Set propio (por ejemplo, la build de la IA). Reemplaza los sets anteriores
         de ese campeón que correspondan a title_prefix y no toca ningún otro.
@@ -611,7 +610,7 @@ class LCUConnector:
         item_set = {
             "title": title,
             "associatedChampions": [champion_id] if champion_id else [],
-            "associatedMaps": [11],
+            "associatedMaps": [12] if mode == "ARAM" else [11],
             "map": "any",
             "mode": "any",
             "preferredItemSlots": [],
@@ -627,6 +626,8 @@ class LCUConnector:
             sum_id = summoner["summonerId"]
             # Límite de palabra tras el prefijo: "IA - Vi" no debe borrar "IA - Viego" ni "IA - Viktor"
             def keep_set(s: Dict[str, Any]) -> bool:
+                if s.get("associatedMaps") and item_set["associatedMaps"][0] not in s["associatedMaps"]:
+                    return True
                 t = str(s.get("title", ""))
                 return t != title_prefix and not t.startswith(title_prefix + " ")
 

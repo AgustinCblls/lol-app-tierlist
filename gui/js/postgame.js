@@ -17,6 +17,14 @@ function loadPostGameAutopsy(force = false) {
     });
 }
 
+function planComparisonHtml(comparison) {
+    if (!comparison) return '';
+    return `<div class="gp-review"><small>Plan original</small><strong>${escapeHtml(comparison.goal)}</strong>
+        <p>${comparison.facts.map(escapeHtml).join(' · ')}</p>
+        <small>Para revisar en la repetición</small>${escapeHtml(comparison.question)}
+        <p class="gp-memory">El marcador final no indica en qué momento cambió la ventaja.</p></div>`;
+}
+
 function renderPostGameAutopsy(data) {
     const cardEl = document.getElementById('postGameAutopsyCard');
     const headerEl = document.getElementById('autopsyHeader');
@@ -71,6 +79,7 @@ function renderPostGameAutopsy(data) {
     // 2. Veredicto
     verdictEl.innerHTML = `
         <strong>Diagnóstico Táctico:</strong> ${escapeHtml(data.verdict_summary)}
+        ${data.comparison ? `<details class="gp-review-toggle"><summary>Comparar plan y resultado · sin IA</summary>${planComparisonHtml(data.comparison)}</details>` : ''}
     `;
 
     // 3. Medallas / Fortalezas y Puntos Críticos (ocultar rejilla en remakes)

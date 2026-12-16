@@ -130,7 +130,7 @@ class DataDragon:
                 latest = requests.get(f"{DDRAGON_URL}/api/versions.json", timeout=5).json()[0]
                 # Las cachés antiguas no traen objetos (o no los clasifican, o no traen precios ni recetas):
                 # se vuelve a descargar el parche
-                items_ok = self._data["items"] and "recipe" in next(iter(self._data["items"].values()))
+                items_ok = self._data["items"] and "aram" in next(iter(self._data["items"].values()))
                 runes_ok = self._data["runes"] and "slot" in next(iter(self._data["runes"].values()))
                 if latest == self._data["version"] and items_ok and runes_ok:
                     return True
@@ -189,6 +189,7 @@ class DataDragon:
         return {
             "name": item.get("name", ""),
             "purchasable": purchasable,
+            "aram": bool(item.get("maps", {}).get("12", False)),
             "sr": bool(item.get("maps", {}).get("11", False)),
             "complete": bool(is_final or is_boots),
             "boots": is_boots,
@@ -347,43 +348,51 @@ class DataDragon:
     def has_item_data(self) -> bool:
         return bool(self._data["items"])
 
-    def item_available(self, item_id: Any) -> bool:
+    def item_available(self, item_id: Any, mode: str = "") -> bool:
         """
-        True si el objeto existe y se puede comprar en la Grieta del Invocador en el parche actual.
+        True si el objeto existe y se puede comprar en el mapa seleccionado.
         Sin catálogo de objetos (sin conexión la primera vez) no se descarta nada.
         """
         if not self._data["items"]:
             return True
         item = self._data["items"].get(_to_int(item_id))
-        return bool(item and item["purchasable"] and item["sr"])
+        if not item or not item.get("purchasable"):
+            return False
+        if (mode or "").upper() == "ARAM":
+            # Cachés antiguas sin la bandera de mapa, hasta que termine refresh().
+            return bool(item.get("aram", item.get("sr")))
+        return bool(item.get("sr"))
 
-    def completed_items(self) -> List[Dict[str, Any]]:
-        """Objetos finales y botas que se pueden comprar en la Grieta en este parche (para la IA)."""
+    def completed_items(self, mode: str = "") -> List[Dict[str, Any]]:
+        """Objetos finales y botas que se pueden comprar en el mapa en este parche (para la IA)."""
         # Hay variantes del mismo objeto con IDs especiales (p. ej. 3001 y 223001): se queda el ID normal
         by_name: Dict[str, Dict[str, Any]] = {}
         for item_id in sorted(self._data["items"]):
             item = self._data["items"][item_id]
-            if item.get("complete") and item["purchasable"] and item["sr"]:
+            if item.get("complete") and self.item_available(item_id, mode):
                 by_name.setdefault(item["name"], {"id": item_id, "name": item["name"], "boots": item.get("boots", False)})
         return sorted(by_name.values(), key=lambda i: i["name"])
 
-    def item_id_by_name(self, name: Any) -> Optional[int]:
+    def item_id_by_name(self, name: Any, mode: str = "") -> Optional[int]:
         """ID de un objeto disponible en la Grieta a partir de su nombre en inglés (ignora mayúsculas y signos)."""
         wanted = _normalize(name)
         if not wanted:
             return None
         for item_id in sorted(self._data["items"]):
             item = self._data["items"][item_id]
-            if _normalize(item["name"]) == wanted and item["purchasable"] and item["sr"]:
+            if _normalize(item["name"]) == wanted and self.item_available(item_id, mode):
                 return item_id
         return None
 
-    def starter_items(self) -> List[Dict[str, Any]]:
+    def starter_items(self, mode: str = "") -> List[Dict[str, Any]]:
         """Objetos que se pueden comprar con el oro inicial en la Grieta (para la IA), con su precio."""
         by_name: Dict[str, Dict[str, Any]] = {}
         for item_id in sorted(self._data["items"]):
             item = self._data["items"][item_id]
-            if item.get("starter") and item["sr"]:
+            if not self.item_available(item_id, mode):
+                continue
+            if item.get("starter") or (mode == "ARAM" and 0 < (item.get("gold") or 0) <= 1400
+                                       and "Trinket" not in item.get("tags", [])):
                 by_name.setdefault(item["name"], {"id": item_id, "name": item["name"], "gold": item.get("gold")})
         return sorted(by_name.values(), key=lambda i: i["name"])
 
@@ -431,18 +440,21 @@ class DataDragon:
         """
         if _depth > 4:
             return False
+        # Algunos catálogos indican la misión explícitamente y omiten la receta.
+        if (self._data["items"].get(_to_int(item_id)) or {}).get("quest"):
+            return True
         for component in self.item_recipe(item_id):
             entry = self._data["items"].get(component)
             if entry and (not entry.get("purchasable") or self.item_from_quest(component, _depth + 1)):
                 return True
         return False
 
-    def antiheal_items(self) -> List[Dict[str, Any]]:
+    def antiheal_items(self, mode: str = "") -> List[Dict[str, Any]]:
         """Objetos con anticuración que se pueden comprar en la Grieta (componentes incluidos), con sus etiquetas."""
         by_name: Dict[str, Dict[str, Any]] = {}
         for item_id in sorted(self._data["items"]):
             item = self._data["items"][item_id]
-            if item.get("antiheal") and item["purchasable"] and item["sr"]:
+            if item.get("antiheal") and self.item_available(item_id, mode):
                 by_name.setdefault(item["name"], {"id": item_id, "name": item["name"], "gold": item.get("gold"),
                                                   "tags": item.get("tags") or []})
         return list(by_name.values())

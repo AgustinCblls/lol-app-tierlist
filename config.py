@@ -12,6 +12,7 @@ import os
 import sys
 import json
 import base64
+import windows_vault as vault
 import ctypes
 import logging
 import threading
@@ -68,8 +69,8 @@ def _protect_secret(plaintext: str) -> str:
     if not _crypt32.CryptProtectData(
         ctypes.byref(in_blob), "LoLCompanion", None, None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob)
     ):
-        log.warning("DPAPI CryptProtectData falló (err=%s); se guarda la clave sin cifrar.", ctypes.get_last_error())
-        return plaintext
+        log.warning("DPAPI CryptProtectData falló (err=%s); no se guardó la clave.", ctypes.get_last_error())
+        raise OSError("No se pudo cifrar la clave")
     try:
         cipher = ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
@@ -114,6 +115,16 @@ def _encrypt_for_disk(data: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(data)
     for k in SECRET_KEYS:
         if k in out and isinstance(out[k], str) and out[k]:
+            if out[k].startswith((vault.PREFIX, _DPAPI_PREFIX)):
+                continue
+            if vault.AVAILABLE:
+                try:
+                    out[k] = vault.put(k, out[k])
+                    continue
+                except OSError:
+                    log.warning("Administrador de credenciales no disponible, se usará DPAPI.")
+            if os.name == "nt" and _crypt32 is None:
+                raise OSError("Almacenamiento protegido no disponible")
             out[k] = _protect_secret(out[k])
     return out
 
@@ -123,6 +134,11 @@ def _decrypt_from_disk(data: Dict[str, Any]) -> Dict[str, Any]:
     for k in SECRET_KEYS:
         if k in out and isinstance(out[k], str) and out[k].startswith(_DPAPI_PREFIX):
             out[k] = _unprotect_secret(out[k], k)
+        elif isinstance(out.get(k), str) and out[k].startswith(vault.PREFIX):
+            try:
+                out[k] = vault.get(k, out[k])
+            except (OSError, ValueError):
+                out[k] = ""
     return out
 
 
@@ -174,6 +190,9 @@ def _write(data: Dict[str, Any]) -> None:
             json.dump(payload, f, indent=2)
         os.replace(tmp, path)
     except Exception:
+        for key in SECRET_KEYS:
+            if payload.get(key) != data.get(key):
+                vault.discard(key, payload.get(key))
         try:
             if os.path.exists(tmp):
                 os.remove(tmp)
@@ -218,7 +237,13 @@ def load_config() -> Dict[str, Any]:
 
 
 def get_setting(key: str, default: Any = None) -> Any:
-    return load_config().get(key, default)
+    # Evita acceder a todas las credenciales al leer una preferencia no sensible.
+    with _lock:
+        path = config_path()
+        if not os.path.exists(path):
+            return _migrate_locked().get(key, default)
+        value = _read(path).get(key, default)
+        return _decrypt_from_disk({key: value})[key] if key in SECRET_KEYS else value
 
 
 def update_settings(updates: Dict[str, Any]) -> bool:
@@ -230,7 +255,8 @@ def update_settings(updates: Dict[str, Any]) -> bool:
     with _lock:
         path = config_path()
         if not os.path.exists(path):
-            cfg = _migrate_locked()
+            _migrate_locked()
+            cfg = _read(path) if os.path.exists(path) else {}
         else:
             try:
                 cfg = _read_strict(path)
@@ -241,9 +267,13 @@ def update_settings(updates: Dict[str, Any]) -> bool:
                 log.warning("config.json ilegible (%s); se respalda antes de guardar el nuevo valor.", e)
                 _backup_corrupt(path)
                 cfg = {}
+        old = {k: cfg.get(k) for k in SECRET_KEYS.intersection(updates)}
         cfg.update(updates)
         try:
             _write(cfg)
+            for key, ref in old.items():
+                if ref != cfg.get(key):
+                    vault.discard(key, ref)
             return True
         except OSError as e:
             log.error("No se pudo guardar config.json: %s", e)
@@ -252,3 +282,20 @@ def update_settings(updates: Dict[str, Any]) -> bool:
 
 def set_setting(key: str, value: Any) -> bool:
     return update_settings({key: value})
+
+
+def migrate_secrets():
+    """Solo al iniciar la aplicación, sin tocar variables de entorno ni otros programas."""
+    if not vault.AVAILABLE:
+        return
+    with _lock:
+        if not os.path.exists(config_path()):
+            return
+        raw = _read(config_path())
+        keys = {k: _unprotect_secret(v, k) for k, v in raw.items() if k in SECRET_KEYS
+                and isinstance(v, str) and v and not v.startswith(vault.PREFIX)}
+        if any(keys.values()):
+            try:
+                _write({**raw, **{k: v for k, v in keys.items() if v}})
+            except OSError:
+                log.warning("Se conserva la configuración anterior.")

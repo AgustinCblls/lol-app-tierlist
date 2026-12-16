@@ -119,7 +119,7 @@ function pickBestHtml(a) {
         return summary || status ? `<div class="pk-ai">${summary}${status}</div>` : '';
     }
     const opponent = a.lane_opponent && a.lane_opponent.champion;
-    const label = aiBest ? `✨ Recomendación de la IA${a.ai ? '' : ' · análisis anterior'}` : '🧮 Mejor opción según los datos';
+    const label = aiBest ? `✨ Recomendación de la IA${a.earlier_analysis || !a.ai ? ' · antes de los últimos cambios' : a.frozen ? ' · al elegir campeón' : ''}` : '🧮 Mejor opción según los datos';
     const reason = aiBest ? aiBest.reason : (entry.reasons || []).slice(0, 3).join(' · ');
     const wr = entry.winrate != null
         ? `<span class="pk-wr">${entry.winrate}%${entry.tier ? ` · ${escapeHtml(entry.tier)}` : ''}</span>` : '';
@@ -269,8 +269,8 @@ function pickDraftLine(a) {
         : '';
     return [
         lane,
-        a.enemies.length ? `Rivales: <strong>${a.enemies.map(escapeHtml).join(', ')}</strong>` : 'Los rivales aún no eligieron',
-        a.allies_picked.length ? `Aliados: ${a.allies_picked.map(escapeHtml).join(', ')}` : '',
+        a.enemies?.length ? `Rivales: <strong>${a.enemies.map(escapeHtml).join(', ')}</strong>` : 'Los rivales aún no eligieron',
+        a.allies_picked?.length ? `Aliados: ${a.allies_picked.map(escapeHtml).join(', ')}` : '',
         data,
     ].filter(Boolean).join(' · ');
 }
@@ -317,7 +317,7 @@ function renderPickAdvice(a, forceRender = false) {
         </div>`;
     card.innerHTML = `
         <div class="gp-header">
-            <div class="gp-title">🎯 Qué pickear · ${escapeHtml(a.role_name)} ${a.frozen ? '' : pickTurnBadge(a)}</div>
+            <div class="gp-title">🎯 ${a.frozen ? 'Selección' : 'Qué pickear'} · ${escapeHtml(roleName(a.my_role || a.role_name))} ${a.frozen ? (ai.best?.champion ? `<span class="gp-meta">IA al elegir · ${escapeHtml(ai.best.champion)}</span>` : '') : pickTurnBadge(a)}</div>
             <div class="gp-actions">
                 ${a.frozen ? '<span class="dv-frozen">📌 Del draft de esta partida</span>'
                     : `<button class="gp-btn" id="pickAiBtn" ${a.ai_pending || !a.ai_configured ? 'disabled' : ''}>${a.ai_pending ? '⏳ Analizando…' : '✨ Analizar con IA'}</button>`}
@@ -353,7 +353,7 @@ function hoverPick(champion) {
 // Se llama en cada refresco del champ select; mientras la IA trabaja o faltan datos, se consulta más seguido
 function loadPickAdvice(forceAi = false) {
     if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_pick_advice) return;
-    if (pickAdviceLoading && !forceAi) return;
+    if (gamePlanState.archived || pickAdviceLoading) return;
     const reqId = ++pickRequestId;
     pickAdviceLoading = true;
     clearTimeout(pickAdvicePoll);

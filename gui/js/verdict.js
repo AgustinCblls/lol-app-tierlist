@@ -31,7 +31,7 @@ function verdictChamp(name, inferred) {
 
 function verdictAiBox(v) {
     if (v.frozen && !v.ai) return '';
-    if (!v.ai_configured) return '<div class="pk-ai muted">✨ Configura la IA con el botón «🧠 IA» para que explique el draft.</div>';
+    if (!v.ai_configured && !v.ai && !v.ai_previous) return '<div class="pk-ai muted">✨ Configura la IA con el botón «🧠 IA» para que explique el draft.</div>';
     const ai = v.ai || v.ai_previous;
     const working = v.ai_pending ? '<div class="pk-ai-working"><span class="gp-spinner"></span>La IA está analizando el draft…</div>' : '';
     const error = v.ai_error && !v.ai_pending
@@ -41,13 +41,16 @@ function verdictAiBox(v) {
     return `
         ${error}
         <div class="pk-ai ${v.ai ? '' : 'stale'}">
-            <div class="pk-ai-summary">✨ ${escapeHtml(ai.headline)}</div>
-            ${row('👑', 'Cómo ganamos:', ai.win_condition)}
-            ${row('📈', 'Fuerza en el tiempo:', ai.power_curve)}
-            ${row('🔗', 'Sinergias:', ai.synergies)}
-            ${row('⚠️', 'Peligro:', ai.danger)}
+            ${ai.headline ? `<div class="pk-ai-summary">✨ ${escapeHtml(ai.headline)}</div>` : ''}
+            ${ai.filtered ? '<small class="gp-verified">Se omitió un consejo que confundía a los equipos.</small>' : ''}
+            <div class="dv-tactics">
+            ${row('👑', 'Cómo ganar', ai.win_condition)}
+            ${row('📈', 'Cuándo pelear', ai.power_curve)}
+            ${row('🔗', 'Sinergias', ai.synergies)}
+            ${row('⚠️', 'Peligro', ai.danger)}
+            </div>
             ${verdictRunesHtml(ai.runes, v.frozen)}
-            <div class="pk-ai-meta">${escapeHtml(ai.provider || 'IA')} • ${escapeHtml(ai.model || '')} • ${ai.elapsed}s${v.ai ? '' : ' • análisis anterior'}</div>
+            <div class="pk-ai-meta">${escapeHtml(ai.provider || 'IA')} • ${escapeHtml(ai.model || '')} • ${ai.elapsed ? Number(ai.elapsed)+'s' : ''}${v.ai && !v.earlier_analysis ? '' : ' • análisis anterior'}</div>
             ${working}
         </div>`;
 }
@@ -125,7 +128,7 @@ function renderDraftVerdict(v, forceRender = false) {
     verdictLastData = v;
     const ai = v.ai || v.ai_previous || {};
     const notes = ai.lanes || {};
-    const lanes = (v.lanes || []).map(l => `
+    const lanes = [...(v.lanes || [])].sort((a,b) => Number(!!b.is_me) - Number(!!a.is_me)).map(l => `
         <div class="dv-lane ${l.is_me ? 'me' : ''}">
             <div class="dv-lane-name">${escapeHtml(l.lane_name)}${l.is_me ? ' (tú)' : ''}</div>
             <div class="dv-vs">${verdictChamp(l.ally, l.ally_inferred)}<span class="dv-x">vs</span>${verdictChamp(l.enemy, l.enemy_inferred)}</div>
@@ -171,7 +174,7 @@ function renderDraftVerdict(v, forceRender = false) {
 
 function loadDraftVerdict(forceAi = false) {
     if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_draft_verdict) return;
-    if (verdictLoading && !forceAi) return;
+    if (gamePlanState.archived || verdictLoading) return;
     const reqId = ++verdictRequestId;
     verdictLoading = true;
     clearTimeout(verdictPoll);

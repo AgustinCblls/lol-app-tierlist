@@ -12,6 +12,7 @@ function hideLiveBuild() {
     const card = liveBuildCard();
     if (card) card.style.display = 'none';
     liveBuildLastKey = '';
+    updatePlanPhase(null);
 }
 
 function liveClock(seconds) {
@@ -37,19 +38,19 @@ function liveNextHtml(d) {
     }
     let action;
     if (n.missing <= 0) {
-        action = `<div class="lb-buy ready">¡Te alcanza! Cómprala entera (${liveGold(n.remaining)} de oro).</div>`;
+        action = !n.buy?.length ? '<div class="lb-buy">Revisá el espacio en el inventario antes de comprar.</div>' : `<div class="lb-buy ready">¡Te alcanza! Cómprala entera (${liveGold(n.remaining)} de oro).</div>`;
     } else if ((n.buy || []).length) {
-        action = `<div class="lb-buy">Compra ya: ${n.buy.map(i => `<span class="lb-buy-item">${liveItemIcon(i, 'sm')}${escapeHtml(i.name)}</span>`).join('<span class="lb-plus">+</span>')}
+        action = `<div class="lb-buy">Compra ya: ${n.buy.map(i => `<span class="lb-buy-item">${liveItemIcon(i, 'sm')}${escapeHtml(itemName(i))}</span>`).join('<span class="lb-plus">+</span>')}
             <span class="lb-muted">(${liveGold(n.spent)} de oro)</span></div>`;
     } else {
-        action = `<div class="lb-buy lb-muted">Aún no te alcanza ningún componente: junta ${liveGold(n.missing)} de oro más.</div>`;
+        action = `<div class="lb-buy lb-muted">Sin compra disponible ahora. Para terminarlo necesitás ${liveGold(n.missing)} de oro más.</div>`;
     }
     return `
         <div class="lb-next">
             ${liveItemIcon(n.target, 'lg')}
             <div>
                 <div class="lb-label">Próxima compra</div>
-                <div class="lb-target">${escapeHtml(n.target.name)}
+                <div class="lb-target">${escapeHtml(itemName(n.target))}
                     ${n.missing > 0 ? `<span class="lb-muted">te faltan ${liveGold(n.missing)} de oro</span>` : ''}</div>
                 ${action}
             </div>
@@ -77,15 +78,16 @@ function liveAlertsHtml(d) {
         <div class="lb-alert">
             <span>${LIVE_ALERT_ICONS[a.kind] || '⚠️'}</span>
             <span class="lb-alert-text">${escapeHtml(a.text)}</span>
-            ${a.item ? `<span class="lb-suggest" title="Situacional que conviene adelantar">${liveItemIcon(a.item, 'sm')}${escapeHtml(a.item.name)}
-                ${a.item.gold ? `<span class="lb-muted">${liveGold(a.item.gold)}</span>` : ''}</span>` : ''}
+            ${a.item ? `<span class="lb-suggest" title="Situacional que conviene adelantar">${liveItemIcon(a.item, 'sm')}${escapeHtml(itemName(a.item))}
+                ${a.missing != null ? `<span class="lb-muted">${a.missing ? 'Faltan '+liveGold(a.missing)+' de oro' : 'Te alcanza'}</span>` : ''}</span>` : ''}
         </div>`).join('')}</div>`;
 }
 
 function renderLiveBuild(d) {
     const card = liveBuildCard();
     if (!card) return;
-    if (!d || d.status !== 'ok') return hideLiveBuild();
+    if (gamePlanState.archived || !d || d.status !== 'ok') return hideLiveBuild();
+    updatePlanPhase(d.game_time);
     const key = JSON.stringify(d);
     if (key === liveBuildLastKey && card.style.display === 'block') return;
     liveBuildLastKey = key;
@@ -97,6 +99,8 @@ function renderLiveBuild(d) {
                 <span class="gp-meta">${escapeHtml(d.champion || '')} · ${liveClock(d.game_time)} · ${liveGold(d.gold)} de oro${source ? ` · ${source}` : ''}</span>
             </div>
         </div>
+        ${(d.guidance || []).map(text=>`<div class="gp-combo"><b>Ahora</b> ${escapeHtml(text)}</div>`).join('')}
+        ${(d.changes || []).map(change=>`<div class="gp-inventory">${change.skip ? 'Omitido por incompatibilidad' : 'Alternativa comprada'} · ${escapeHtml(itemName({id:change.new || change.old,name:change.name}))}</div>`).join('')}
         ${liveNextHtml(d)}
         ${liveProgressHtml(d)}
         ${liveAlertsHtml(d)}

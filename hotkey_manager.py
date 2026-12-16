@@ -154,7 +154,11 @@ class GlobalHotkeyManager:
 
     def _load_saved_hotkey(self) -> str:
         """Carga la tecla guardada en config.json o usa la predeterminada."""
-        return get_setting("hotkey") or self.DEFAULT_HOTKEY
+        saved = get_setting("hotkey") or self.DEFAULT_HOTKEY
+        if saved.lower() == "ctrl+x":
+            set_setting("hotkey", self.DEFAULT_HOTKEY)
+            return self.DEFAULT_HOTKEY
+        return saved
 
     def save_hotkey(self, combo_str: str):
         """Persiste la tecla elegida en config.json."""
@@ -166,6 +170,8 @@ class GlobalHotkeyManager:
         Devuelve False si la combinación no es válida o si Windows no deja registrarla
         (por ejemplo, porque otra aplicación ya la usa); en ese caso se mantiene el atajo anterior.
         """
+        if combo_str.lower() == "ctrl+x":
+            return False
         mods, vk = parse_combo(combo_str)
         if not vk:
             log.warning(f"Tecla inválida o no soportada: {combo_str}")

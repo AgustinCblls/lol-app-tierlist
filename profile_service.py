@@ -1,4 +1,5 @@
 import time
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, List, Optional
 
@@ -9,7 +10,7 @@ from player_profile import find_local_participant
 from roles import resolve_match_lane
 
 REMAKE_SECONDS = 300
-NON_SR_QUEUES = {450, 1700, 720}
+NON_SR_QUEUES = {450, 1700, 720, 2400}
 NON_SR_MODES = {"ARAM", "CHERRY"}
 
 QUEUE_NAMES = {
@@ -18,6 +19,7 @@ QUEUE_NAMES = {
     400: "Normal Draft",
     430: "Normal Oculta",
     450: "ARAM",
+    2400: "ARAM Mayhem",
     480: "Swiftplay",
     490: "Partida Rápida",
     700: "Clash",
@@ -302,12 +304,15 @@ class ProfileService:
 
             matches.append({
                 "game_id": g.get("gameId"),
+                "played_at": int(g.get("gameCreation") or 0) // 1000,
+                "is_sr": is_sr,
                 "win": win,
                 "is_remake": is_remake,
                 "lane": lane or "",
                 "queue_name": queue_name,
                 "time_ago": time_ago,
                 "duration_str": duration_str,
+                "vision_per_min": round(stats["visionScore"] / duration_min, 2) if isinstance(stats.get("visionScore"), (float, int)) else None,
                 "champion_name": champ_name,
                 "champion_slug": champ_slug,
                 "champ_level": champ_level,
@@ -405,6 +410,7 @@ class ProfileService:
 
         return {
             "status": "connected",
+            "account_key": hashlib.sha256(puuid.encode()).hexdigest(),
             "summoner": {
                 "name": full_name,
                 "game_name": game_name,

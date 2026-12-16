@@ -39,7 +39,7 @@ function initTableSort() {
 
 function tierBadgeClass(tier) {
     const clean = String(tier || 'B').trim();
-    return 'tier-' + clean.replace('+', '-plus').replace('-', '-minus').replace(/[^a-zA-Z0-9-]/g, '');
+    return 'tier-' + clean.replace('-', '-minus').replace('+', '-plus').replace(/[^a-zA-Z0-9-]/g, '');
 }
 
 function sortChampions(champions, key, direction) {
@@ -132,7 +132,7 @@ function renderTierlistTable() {
                         <span>${escapeHtml(c.name)}</span>
                     </div>
                 </td>
-                <td class="col-lane" style="text-transform: capitalize; color: #94a3b8;">${escapeHtml(c.lane)}</td>
+                <td class="col-lane" style="text-transform: capitalize; color: #94a3b8;">${escapeHtml(roleName(c.lane))}</td>
                 <td class="col-wr">
                     <span class="${deltaColor}">${c.winrate}%</span>
                     ${deltaHtml}
@@ -161,14 +161,17 @@ function loadTierlist(lane) {
         }
 
         currentTierlistData = data;
+        if (lane === 'all') { desktop.meta = data; renderHome(); }
         if (typeof populateChampionDatalist === 'function') {
             populateChampionDatalist(data.champions.map(c => c.name));
         }
-        document.getElementById('patchPill').innerText = `Parche ${data.patch} • Media Esmeralda+: ${data.average_winrate}% • (${data.champions.length} Campeones)`;
+        document.getElementById('patchPill').innerText = `Parche ${data.patch} · Esmeralda+ · ${data.champions.length} campeones${data.stale_at ? " · Guardado " + formatSavedAt(data.stale_at) : ""}`;
 
         renderTierlistTable();
     }).catch(err => {
         if (reqId !== tierlistRequestId) return;
+        if (lane === 'all') { desktop.metaError = true; renderHome(); }
+        document.getElementById('patchPill').textContent = 'Sin conexión a Lolalytics';
         tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; padding: 30px; color: #ef4444;">Error al cargar: ${escapeHtml(err)}</td></tr>`;
     });
 }

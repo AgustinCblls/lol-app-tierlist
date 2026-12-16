@@ -11,11 +11,14 @@ from typing import Dict, Any, List, Optional, Tuple
 import webview
 
 from ai_history import AIHistory
+from companion import CompanionViews, favorite_build, patch_delta
 from app_logging import setup_logging
 from cache import TTLCache
 from config import get_setting, set_setting
 from ddragon import get_ddragon
 from game_plan import GamePlanService
+import match_advice as tactics
+from build_advice import enrich_build
 from hotkey_manager import GlobalHotkeyManager
 from lcu_connector import LCUConnector, EVENT_CHAMP_SELECT, EVENT_GAMEFLOW_PHASE
 from lolalytics import LolalyticsClient
@@ -108,7 +111,7 @@ def _release_single_instance_mutex(handle: Optional[int]) -> None:
             pass
 
 
-class AppAPI:
+class AppAPI(CompanionViews):
     """
     API puente entre el Frontend HTML/CSS/JS y los módulos de Python.
     Todos los atributos internos llevan guion bajo '_' para que PyWebView
@@ -126,6 +129,7 @@ class AppAPI:
         # La IA parte de la build de Lolalytics de tu campeón para recomendar objetos según los rivales
         self._game_plan = GamePlanService(
             build_provider=lambda champ, role: self._lolalytics.get_champion_build(champ, lane=normalize_lane(role)),
+            aram_build_provider=lambda champ: self._lolalytics.get_aram_build(champ),
             history=self._ai_history)
         # Último resultado del scouting: la estrategia se genera a partir de él sin volver a escanear
         self._last_scout: Optional[Dict[str, Any]] = None
@@ -156,6 +160,7 @@ class AppAPI:
         self._game_snapshot = SnapshotStore("last_game")
         self._showing_last_game = False
         self._auto_runes_enabled = bool(get_setting("auto_runes", True))
+        self._apply_notice = None
         self._last_applied_key: Optional[tuple] = None
         self._apply_state_lock = threading.Lock()
         self._window = None
@@ -319,11 +324,13 @@ class AppAPI:
 
     def get_tierlist(self, lane: str = "all") -> Dict[str, Any]:
         """Obtiene la Tier List de Lolalytics."""
-        return self._lolalytics.get_tierlist(lane=lane)
+        data = self._lolalytics.get_tierlist(lane=lane)
+        return patch_delta(data) if lane == "all" else data
 
     def get_champion_build(self, champion_name: str, lane: str = "") -> Dict[str, Any]:
         """Obtiene la build completa (runas e items) de un campeón para un rol opcional."""
-        build = self._lolalytics.get_champion_build(champion_name, lane=normalize_lane(lane))
+        build = (self._lolalytics.get_aram_build(champion_name) if lane == "aram" else
+                 self._lolalytics.get_champion_build(champion_name, lane=normalize_lane(lane)))
         # Versión e iconos de Data Dragon (copia: la build cacheada no se modifica)
         return {**build, "ddragon_version": get_ddragon().version, "icons": self._build_icons(build)}
 
@@ -432,30 +439,20 @@ class AppAPI:
 
     # ------------------------------------------------- runas e Item Sets
 
-    def _apply_build_for(self, champion_name: str, champion_id: Optional[int], role: Optional[str],
-                         inject_all_roles: bool = True) -> bool:
-        """Inyecta la página de runas del rol y los Item Sets (de ese rol o de todos los viables)."""
-        lane = normalize_lane(role)
-        champion_id = champion_id or self._lcu.get_champion_id(champion_name) or 0
-        with self._apply_lock:
-            build = self._lolalytics.get_champion_build(champion_name, lane=lane)
-            payload = build["most_popular"]["runes"]["lcu_payload"]
-            rune_ok = self._lcu.apply_rune_page(payload["name"], payload["primaryStyleId"],
-                                                payload["subStyleId"], payload["selectedPerkIds"])
-            if inject_all_roles:
-                multi = self._lolalytics.get_champion_multi_builds(champion_name, requested_lane=lane)
-                self._lcu.inject_multi_build_item_sets(champion_name, champion_id, multi, active_role=lane or "")
-            else:
-                self._lcu.inject_item_set_for_champion(champion_name, champion_id, build, role_name=lane or "")
-        return rune_ok
+    def _apply_build_for(self, champion_name, champion_id, role, inject_all_roles=True, aram=False):
+        result = self._install_build(champion_name, champion_id, role, inject_all_roles, aram)
+        self._apply_notice = {**result, "at": time.time()}
+        # Evitar repetir una operación parcial en cada evento de selección.
+        return result["runes"] or result["items"]
 
-    def apply_runes_and_items(self, champion_name: str, lane: str = "", inject_all_roles: bool = True) -> bool:
-        """Inyecta tanto la página de runas del rol actual como los Item Sets multi-rol en la tienda de LoL."""
-        try:
-            return self._apply_build_for(champion_name, None, lane, inject_all_roles)
-        except Exception:
-            log.exception("Error al aplicar runas e items de %s", champion_name)
-            return False
+    def _install_build(self, champion_name, champion_id, role, multi, aram, choice=None):
+        from build_install import install_build
+        with self._apply_lock:
+            return install_build(self._lcu, self._lolalytics, champion_name, champion_id,
+                                 normalize_lane(role), multi, aram, choice)
+
+    def apply_runes_and_items(self, champion_name: str, lane: str = "", inject_all_roles: bool = True, choice=None) -> Dict[str, Any]:
+        return self._install_build(champion_name, None, lane, inject_all_roles, lane == "aram", choice)
 
     def apply_runes(self, page_name: str, primary_style_id: int, sub_style_id: int, selected_perk_ids: List[int]) -> bool:
         """Inyecta una página de runas directamente en el cliente de LoL."""
@@ -481,6 +478,16 @@ class AppAPI:
                     payload["name"], payload["primaryStyleId"], payload["subStyleId"], payload["selectedPerkIds"]))
         return bool(self._lcu.apply_rune_page(
             payload["name"], payload["primaryStyleId"], payload["subStyleId"], payload["selectedPerkIds"]))
+
+    def _is_aram_champ_select(self, session: Dict[str, Any]) -> bool:
+        """Si la selección es de ARAM (o ARAM: Mayhem): banquillo de ARAM o el Abismo según el cliente."""
+        if session.get("benchEnabled"):
+            return True
+        try:
+            return ScoutService._mode_from_gameflow(self._lcu.request("GET", "/lol-gameflow/v1/session")) == "ARAM"
+        except Exception as e:
+            log.warning("No se pudo leer el modo de juego de la selección: %s", e)
+            return False
 
     def _handle_champ_select(self, session: Optional[Dict[str, Any]]):
         """
@@ -525,7 +532,11 @@ class AppAPI:
         def job():
             ok = False
             try:
-                ok = bool(self._apply_build_for(champ_name, champ_id, role))
+                if self._is_aram_champ_select(session):
+                    log.info("Selección de ARAM: runas e Item Set de la build de ARAM de %s", champ_name)
+                    ok = bool(self._apply_build_for(champ_name, champ_id, role, aram=True))
+                else:
+                    ok = bool(self._apply_build_for(champ_name, champ_id, role))
             except Exception:
                 log.exception("Error inyectando la build de %s", champ_name)
             if not ok:
@@ -631,6 +642,7 @@ class AppAPI:
         return {
             "connected": True,
             **summary,
+            "apply_notice": getattr(self, "_apply_notice", None),
             "game_phase": phase,
             "in_champ_select": phase == "ChampSelect",
             "in_game": in_game,
@@ -647,20 +659,46 @@ class AppAPI:
             # Se guarda la partida (y su estrategia, si ya la había) para seguir viéndola al terminar
             previous = self._game_snapshot.load()
             prev = previous["data"] if previous else {}
-            same_game = bool(previous) and self._same_game(prev.get("game_key"), self._game_key(result))
+            same_game = bool(previous) and self._matches_scout(prev, result)
+            draft = self._merge_drafts(self._draft_for_game(self._game_key(result), result.get("game_id")),
+                                       prev.get("draft") if same_game else None)
+            if draft and (self._player_count(result) < 10 or any(not p.get("champion_name")
+                          for side in ("allies", "enemies") for p in result.get(side) or [])):
+                result = tactics.recover_roster(result, draft.get("verdict"), get_ddragon())
             if same_game and self._player_count(result) < self._player_count(prev):
                 # Lista parcial (p. ej. al terminar la partida): se conserva la completa que ya estaba guardada
                 result = {**{k: v for k, v in prev.items() if k not in ("game_plan", "draft", "game_key")},
                           "status": "in_game"}
             plan = prev.get("game_plan") if same_game else None
-            # El draft de esta partida (picks y veredicto) también queda guardado; lo ya guardado no se pierde
-            draft = self._merge_drafts(self._draft_for_game(self._game_key(result)),
-                                       prev.get("draft") if same_game else None)
             self._game_snapshot.save({**result, "game_key": self._game_key(result), "game_plan": plan, "draft": draft})
         elif status in ("idle", "disconnected"):
             snapshot = self._game_snapshot.load()
             if snapshot:
                 last = snapshot["data"]
+                draft = dict(last.get("draft") or {})
+                verdict = draft.get("verdict")
+                if verdict:
+                    last = tactics.recover_roster(last, verdict, get_ddragon())
+                    draft["verdict"] = {**verdict, **{field: tactics.safe_verdict(verdict.get(field), verdict.get("lanes") or [])
+                                                        for field in ("ai", "ai_previous")}}
+                    last = {**last, "draft": draft}
+                plan = last.get("game_plan") or {}
+                if plan:
+                    items = (GamePlanService.display_items(plan["items"], last.get("game_mode") or "")
+                             if plan.get("items") else None)
+                    context = GamePlanService.build_context({**last, "status": "in_game"})
+                    if context:
+                        dd = get_ddragon()
+                        names = [p["champion"] for p in [context["me"], *context["allies"]]]
+                        context["kits"] = dd.champion_kits(names + [p["champion"] for p in context["enemies"]], fetch=False)
+                        items = enrich_build(items, dd, context["enemies"], names)
+                        plan = tactics.review_plan({**plan, "items": items,
+                                                    "priorities": plan.get("priorities") or tactics.priorities(context),
+                                                    "combo": plan.get("combo") or tactics.combo(context)}, context)
+                        plan = tactics.with_matchups(plan, context, draft.get("verdict"))
+                    elif items:
+                        plan = {**plan, "items": items}
+                    last = {**last, "game_plan": plan}
                 self._last_scout = {**last, "status": "in_game"}
                 self._showing_last_game = True
                 return {**last, "status": "last_game", "live_status": status, "saved_at": snapshot["saved_at"]}
@@ -705,8 +743,18 @@ class AppAPI:
                 merged[kind] = (with_ai or views)[0]
         return merged or None
 
+    @classmethod
+    def _matches_scout(cls, saved, current):
+        if saved.get("account_key") and current.get("account_key") and saved["account_key"] != current["account_key"]:
+            return False
+        if saved.get("game_id") and current.get("game_id"):
+            return str(saved["game_id"]) == str(current["game_id"])
+        return cls._same_game(saved.get("game_key"), cls._game_key(current))
+
     def clear_last_game(self) -> bool:
         """Descarta la última partida guardada en Scouting."""
+        if not self._showing_last_game:
+            return False
         self._game_snapshot.clear()
         self._showing_last_game = False
         self._last_scout = None
@@ -726,7 +774,9 @@ class AppAPI:
         if api_key and (not api_key.startswith("RGAPI-") or any(c.isspace() for c in api_key)):
             return {"configured": False, "valid": False, "platform": None,
                     "message": "La key de Riot debe empezar por RGAPI-."}
-        set_setting("riot_api_key", api_key)
+        if not set_setting("riot_api_key", api_key):
+            return {"configured": bool(self._scout.riot_api), "valid": None, "platform": None,
+                    "message": "No se pudo guardar la clave de Riot."}
         self._scout.set_api_key(api_key)
         log.info("API key de Riot %s", "actualizada" if api_key else "eliminada")
         return self.get_riot_api_status(validate=bool(api_key))
@@ -734,14 +784,14 @@ class AppAPI:
     def get_game_plan(self, force: bool = False) -> Dict[str, Any]:
         """Estrategia de partida (Gemini o Claude) para la partida que se acaba de scoutear."""
         try:
-            if self._showing_last_game and not force:
+            if self._showing_last_game:
                 # Partida terminada: se muestra la estrategia que tenía, sin pedir una nueva por su cuenta
                 snapshot = self._game_snapshot.load()
                 plan = snapshot["data"].get("game_plan") if snapshot else None
                 if plan:
                     return {**plan, "cached": True}
                 return {"status": "waiting",
-                        "message": "La partida terminó. Pulsa «Generar ahora» si quieres la estrategia de esta composición."}
+                        "message": "Esta partida se guardó sin un plan de IA."}
 
             scout = self._last_scout or {}
             in_game = scout.get("status") == "in_game"
@@ -750,11 +800,24 @@ class AppAPI:
                 if waiting:
                     return waiting
 
-            plan_scout = self._last_scout
-            if in_game and self._verdict_for(scout):
-                plan_scout = {**scout, "draft_verdict": self._verdict_for(scout)}
+            profile_store = getattr(self, "_profile_snapshot", None)
+            profile = (profile_store.load() or {}).get("data", {}) if profile_store else {}
+            plan_scout = {**scout, "personal_context": tactics.personal_context(profile, scout)}
+            if in_game:
+                plan_scout["draft_verdict"] = self._verdict_for(scout)
+            plan_scout["draft_data"] = self._matching_verdict(scout)
             result = self._game_plan.get_plan(plan_scout, force=force)
+            # Un resultado tardío no debe sobrescribir el análisis de la siguiente partida.
+            current = self._last_scout or {}
+            if current is not scout and (current.get("status") != scout.get("status") or not self._matches_scout(
+                    {"game_key": self._game_key(scout), "game_id": scout.get("game_id"),
+                     "account_key": scout.get("account_key")}, current)):
+                return {"status": "waiting", "message": "La partida cambió. Actualizando el plan…"}
             if result.get("status") == "ok":
+                if result.get("cached") and result.get("timeline"):
+                    ctx = GamePlanService.build_context(scout)
+                    if ctx:
+                        result = tactics.with_matchups(result, ctx, plan_scout["draft_data"])
                 self._last_plan = result
             if in_game and result.get("status") in ("ok", "error"):
                 self._plan_state(scout)["result"] = result
@@ -778,8 +841,9 @@ class AppAPI:
     def _plan_state(self, scout: Dict[str, Any]) -> Dict[str, Any]:
         key = self._game_key(scout)
         state = getattr(self, "_auto_plan", None)
-        if not state or not self._same_game(state["game"], key):
-            state = self._auto_plan = {"game": key, "seen": time.time(), "result": None}
+        if not state or not self._matches_scout(state, scout):
+            state = self._auto_plan = {"game_key": key, "game_id": scout.get("game_id"),
+                                      "account_key": scout.get("account_key"), "seen": time.time(), "result": None}
         return state
 
     def _auto_plan_gate(self, scout: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -790,14 +854,21 @@ class AppAPI:
         state = self._plan_state(scout)
         snapshot = self._game_snapshot.load()
         stored = (snapshot["data"].get("game_plan")
-                  if snapshot and self._same_game(snapshot["data"].get("game_key"), state["game"]) else None)
+                  if snapshot and self._matches_scout(snapshot["data"], scout) else None)
         if stored:
             roles_changed = bool(stored.get("roles")) and stored["roles"] != self._roles_signature(scout)
-            return {**stored, "cached": True, "roles_changed": roles_changed}
+            if stored.get("timeline"):
+                ctx = GamePlanService.build_context(scout)
+                if ctx:
+                    stored = tactics.with_matchups(stored, ctx, (snapshot["data"].get("draft") or {}).get("verdict"))
+            return {**stored, "cached": True, "roles_changed": roles_changed or bool(stored.get("roles_changed"))}
         if state["result"] is not None:
             return {**state["result"], "cached": True}  # error de la consulta de esta partida: se reintenta con el botón
         players = (scout.get("allies") or []) + (scout.get("enemies") or [])
-        if any(p.get("position_inferred") for p in players) and time.time() - state["seen"] < self.POSITION_WAIT_SECONDS:
+        if scout.get("game_mode") == "CLASSIC" and (len(players) < 10 or any(not p.get("champion_name") for p in players)):
+            return {"status": "waiting", "message": "Esperando los diez campeones para evitar un plan incompleto. "
+                    "Podés generarlo manualmente con los jugadores visibles."}
+        if any(p.get("position_inferred") and not p.get("from_draft") for p in players) and time.time() - state["seen"] < self.POSITION_WAIT_SECONDS:
             return {"status": "waiting",
                     "message": "Esperando a que el juego confirme las posiciones de los rivales para generar la "
                                "estrategia (una sola consulta por partida). Pulsa «Generar ahora» si no quieres esperar."}
@@ -817,7 +888,14 @@ class AppAPI:
                 return {"status": "idle"}
             dd = get_ddragon()
             me = game["me"]
-            items = (self._plan_for_current_game() or {}).get("items") or {}
+            scout = self._last_scout or {}
+            user = next((p for p in scout.get("allies", []) if p.get("is_me")), {})
+            if user.get("champion_name") and tactics.norm(user["champion_name"]) != tactics.norm(me["champion"]):
+                return {"status": "idle"}
+            mode = scout.get("game_mode") or ""
+            plan = self._plan_for_current_game() or {}
+            items = plan.get("items") or {}
+            guidance = tactics.live_coaching(game, user.get("assigned_position"), plan, mode)
             order = [i["id"] for i in items.get("core") or []]
             if items.get("boots"):
                 at = items.get("boots_after")
@@ -826,12 +904,17 @@ class AppAPI:
             source = "ia" if order else None
             base = self._live_base_build(me["champion"])
             if base:
-                ids = lambda names: [i for i in (dd.item_id_by_name(n) for n in names or []) if i]
+                ids = lambda names: [i for i in (dd.item_id_by_name(n, (self._last_scout or {}).get("game_mode")) for n in names or []) if i]
                 if not order:
                     order, source = ids(base.get("core")), "lolalytics"
                 candidates += ids(base.get("situational"))
+            order, candidates, changes = GamePlanService.adapt_inventory(order, candidates, items, me, user, mode)
             purchase = next_purchase(order, me["items"], game["gold"])
-            alerts = live_alerts(game, candidates, dd.damage_type(me["champion_id"]))
+            alerts = live_alerts(game, candidates, dd.damage_type(me["champion_id"]), mode)
+            for alert in alerts:
+                if alert.get("item") and alert["item"] != purchase.get("target"):
+                    alternative = next_purchase([alert["item"]], me["items"], game["gold"])
+                    alert["missing"] = alternative.get("missing")
         except Exception:
             log.exception("Error calculando la build en vivo")
             return {"status": "idle"}
@@ -843,7 +926,7 @@ class AppAPI:
                     "gold": dd.item_gold(item_id)}
         return {
             "status": "ok", "source": source, "champion": me["champion"], "gold": game["gold"],
-            "game_time": game["game_time"],
+            "game_time": game["game_time"], "guidance": guidance, "changes": changes,
             "next": {**purchase, "target": view(purchase.get("target")),
                      "buy": [view(i) for i in purchase.get("buy") or []],
                      "progress": [{**p, **(view(p["id"]) or {})} for p in purchase["progress"]]},
@@ -855,17 +938,20 @@ class AppAPI:
         scout = self._last_scout or {}
         snapshot = self._game_snapshot.load()
         if snapshot and scout.get("status") == "in_game" \
-                and self._same_game(snapshot["data"].get("game_key"), self._game_key(scout)):
+                and self._matches_scout(snapshot["data"], scout):
             return snapshot["data"].get("game_plan")
         return None
 
     def _live_base_build(self, champion: str) -> Optional[Dict[str, Any]]:
-        """Core y situacionales más jugados de tu campeón en tu rol (Lolalytics, cacheado)."""
+        """Core y situacionales más jugados de tu campeón en tu rol, o en ARAM (Lolalytics, cacheado)."""
         scout = self._last_scout or {}
         me = next((p for p in scout.get("allies") or [] if p.get("is_me")), {})
         role = me.get("assigned_position") or me.get("position") or None
         try:
-            build = self._lolalytics.get_champion_build(champion, lane=role)
+            if (scout.get("game_mode") or "").upper() == "ARAM":
+                build = self._lolalytics.get_aram_build(champion)
+            else:
+                build = self._lolalytics.get_champion_build(champion, lane=role)
         except Exception as e:
             log.warning("Sin build de Lolalytics para la build en vivo de %s: %s", champion, e)
             return None
@@ -887,6 +973,7 @@ class AppAPI:
             return None
         try:
             build = self._lolalytics.get_champion_build(me["ally"], lane=me["lane"])
+            build = favorite_build(build, me["ally"], me["lane"])
             return self._game_plan.base_rune_page((build.get("most_popular") or {}).get("runes"), me["ally"], me["lane_name"])
         except Exception as e:
             log.warning("Sin página base de runas para %s: %s", me.get("ally"), e)
@@ -929,6 +1016,8 @@ class AppAPI:
 
     def inject_ai_item_set(self) -> Dict[str, Any]:
         """Inyecta en la tienda del juego la build que recomendó la IA (inicio, orden de compra y situacionales)."""
+        if self._showing_last_game:
+            return {"ok": False, "message": "La partida guardada es de solo lectura."}
         plan = self._current_plan()
         items = (plan or {}).get("items")
         scout = self._last_scout or {}
@@ -951,16 +1040,19 @@ class AppAPI:
             blocks.append({"type": f"Botas (IA): {boots.get('reason', '')}"[:120], "items": [entry(boots)]})
         elif boots:
             order.insert(min(items["boots_after"], len(order)), boots)
+        order = [i for i in order if not i.get("quest")]
         if order:
             ordered = items.get("boots_after") is not None
             blocks.append({"type": "Orden de compra (IA)" if ordered else "Core (IA)", "items": [entry(i) for i in order]})
-        if items.get("situational"):
-            blocks.append({"type": f"Situacionales vs {enemies}"[:120], "items": [entry(i) for i in items["situational"]]})
+        alternatives = [entry(i) for i in items.get("situational") or [] if not i.get("quest")]
+        if alternatives:
+            blocks.append({"type": f"Situacionales vs {enemies}"[:120], "items": alternatives})
         if items.get("options"):
             blocks.append({"type": "Otras opciones habituales (Lolalytics)", "items": [entry(i) for i in items["options"]]})
         title_prefix = f"IA - {champ}"
         ok = self._lcu.inject_custom_item_set(champ, self._lcu.get_champion_id(champ) or 0,
-                                              title_prefix, f"{title_prefix} vs {enemies}"[:75], blocks)
+                                              title_prefix, f"{title_prefix} vs {enemies}"[:75], blocks,
+                                              *(["ARAM"] if scout.get("game_mode") == "ARAM" else []))
         return {"ok": ok, "message": "Build de la IA añadida a la tienda (tecla P)." if ok
                 else "No se pudo inyectar: ¿está abierto el cliente de LoL?"}
 
@@ -1100,6 +1192,7 @@ class AppAPI:
                 log.exception("Error calculando el veredicto del draft")
                 return {"status": "error", "message": "No se pudo calcular el veredicto del draft."}
             with self._verdict_lock:
+                verdict["game_id"] = session.get("gameId")
                 self._verdict_local[key] = verdict
 
         configured = self._game_plan.is_configured()
@@ -1151,9 +1244,11 @@ class AppAPI:
         if game_key:
             memory["game_key"] = game_key
 
-    def _draft_for_game(self, game_key: str) -> Optional[Dict[str, Any]]:
+    def _draft_for_game(self, game_key: str, game_id=None) -> Optional[Dict[str, Any]]:
         """Picks y veredicto del draft que corresponde a esta partida (o None)."""
         memory = getattr(self, "_draft_memory", None) or {}
+        if game_id and memory.get("session") not in (None, "-", 0) and str(memory["session"]) != str(game_id):
+            return None
         if not (memory.get("picks") or memory.get("verdict")):
             return None
         # La selección de campeones va justo antes de la partida: el draft reciente es el de esta partida,
@@ -1170,13 +1265,15 @@ class AppAPI:
             return {"status": "idle"}
         draft = None
         snapshot = self._game_snapshot.load()
-        if snapshot and self._same_game(snapshot["data"].get("game_key"), self._game_key(scout)):
+        if snapshot and self._matches_scout(snapshot["data"], scout):
             draft = snapshot["data"].get("draft")
-        draft = self._merge_drafts(draft, self._draft_for_game(self._game_key(scout))) or {}
+        draft = self._merge_drafts(draft, self._draft_for_game(self._game_key(scout), scout.get("game_id"))) or {}
         view = draft.get(kind)
         if not view or view.get("status") != "ok":
             return {"status": "idle"}
-        return {**view, "frozen": True, "ai_pending": False, "ai": view.get("ai") or view.get("ai_previous"),
+        return {**view, "frozen": True, "ai_pending": False,
+                "earlier_analysis": bool(view.get("ai_previous") and not view.get("ai")),
+                "ai": view.get("ai") or view.get("ai_previous"),
                 "ai_previous": None, "ai_error": None}
 
     def _run_verdict_ai(self, key: str, verdict: Dict[str, Any], session_id: Any):
@@ -1209,12 +1306,33 @@ class AppAPI:
                 # Si la respuesta llega con la selección ya cerrada, también queda guardada con la partida
                 memory["verdict"] = {**view, "ai": result, "ai_pending": False, "ai_error": None}
 
-    def _verdict_for(self, scout: Dict[str, Any]) -> Optional[str]:
-        """Resumen del veredicto del draft de esta misma partida (para el prompt de la estrategia)."""
+    def _matching_verdict(self, scout: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         verdict = getattr(self, "_last_verdict", None)
-        if verdict and self._same_game(verdict.get("game_key"), self._game_key(scout)):
-            return verdict_summary(verdict)
+        if not verdict:
+            store = getattr(self, "_game_snapshot", None)
+            saved = (store.load() or {}).get("data", {}) if store else {}
+            if self._matches_scout(saved, scout):
+                verdict = (saved.get("draft") or {}).get("verdict")
+        if verdict and self._matches_scout(verdict, scout):
+            sides = [({tactics.norm(p.get("champion_name") or get_ddragon().champion_name(p.get("champion_id")))
+                       for p in scout.get(side, [])},
+                      {tactics.norm(l.get(key)) for l in verdict.get("lanes", [])})
+                     for side, key in (("allies", "ally"), ("enemies", "enemy"))]
+            if all(live == draft for live, draft in sides):
+                return verdict
         return None
+
+    def _verdict_for(self, scout: Dict[str, Any]) -> Optional[str]:
+        """Excluir el resumen de selección si el juego corrigió alguno de sus cruces."""
+        verdict = self._matching_verdict(scout)
+        if (not verdict or not isinstance(verdict.get("score"), (int, float))
+                or any(not l.get("lane_name") or not l.get("label") or "winrate" not in l
+                       for l in verdict.get("lanes") or [])):
+            return None
+        ctx = GamePlanService.build_context(scout)
+        if ctx and any(pair.get("changed") for pair in tactics.lane_pairs(ctx, verdict).values()):
+            return None
+        return verdict_summary(verdict)
 
     def get_ai_status(self, validate: bool = False) -> Dict[str, Any]:
         """Estado de la IA (proveedor, modelo, si la key funciona, qué keys hay y los modelos para elegir)."""
@@ -1322,6 +1440,11 @@ class AppAPI:
         """
         result = self._profile_service.get_full_profile()
         if result.get("status") == "connected":
+            from progress import record_profile
+            try:
+                record_profile(result)
+            except Exception:
+                log.exception("No se pudo actualizar el historial de progreso")
             saved_at = self._profile_snapshot.save(result)
             return {**result, "from_cache": False, "saved_at": saved_at}
         snapshot = self._profile_snapshot.load()
@@ -1334,6 +1457,9 @@ class AppAPI:
         """Autopsia táctica de la última partida; con el cliente cerrado, la última guardada."""
         result = self._postgame_service.analyze_last_game(force=force)
         if result.get("status") == "ready":
+            store = getattr(self, "_game_snapshot", None)
+            saved = (store.load() or {}).get("data", {}) if store else {}
+            result = {**result, "comparison": tactics.compare_plan(saved, result)}
             self._postgame_snapshot.save(result)
             # La partida ya está en el historial: se le asigna el resultado a los consejos de la IA
             threading.Thread(target=self._resolve_ai_history_safe, daemon=True, name="ai-history").start()
@@ -1426,6 +1552,8 @@ def main():
         return
 
     log.info("Iniciando LoL Companion (log: %s)", log_path)
+    from config import migrate_secrets
+    migrate_secrets()
     api = AppAPI()
     html_file = os.path.join(get_base_dir(), "gui", "index.html")
 

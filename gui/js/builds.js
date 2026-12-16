@@ -3,6 +3,7 @@ let buildRequestId = 0;
 
 function loadBuild(champName, role = currentBuildRole) {
     const reqId = ++buildRequestId;
+    ++bcRequest;
     document.getElementById('buildEmptyState').style.display = 'block';
     const roleLabel = role && role !== 'all' ? ` para ${escapeHtml(String(role).toUpperCase())}` : '';
     document.getElementById('buildEmptyState').innerHTML = `<h3>Buscando build óptima para ${escapeHtml(champName)}${roleLabel}...</h3>`;
@@ -10,7 +11,9 @@ function loadBuild(champName, role = currentBuildRole) {
 
     if (!window.pywebview || !window.pywebview.api) return;
 
-    loadBuildCounters(champName, role);
+    currentLoadedBuild = null;
+    byId('buildCountersCard').hidden = role === 'aram';
+    if (role !== 'aram') loadBuildCounters(champName, role);
 
     window.pywebview.api.get_champion_build(champName, role).then(data => {
         if (reqId !== buildRequestId) return;
@@ -19,50 +22,18 @@ function loadBuild(champName, role = currentBuildRole) {
             return;
         }
 
-        const pop = data.most_popular;
-        currentLoadedBuild = {
-            champion: data.champion,
-            role: role,
-            runes: pop.runes
-        };
-
-        document.getElementById('buildEmptyState').style.display = 'none';
-        document.getElementById('buildContent').style.display = 'block';
-
-        const displayRole = role && role !== 'all' ? ` (${role.toUpperCase()})` : '';
-        document.getElementById('buildChampTitle').innerText = `${data.champion}${displayRole} - Runas Óptimas`;
-        document.getElementById('buildWinrateBadge').innerText = `${pop.winrate}% WR (${pop.games.toLocaleString()} partidas)`;
-        document.getElementById('buildGamesCount').innerText = `${pop.type}`;
-
-        // Iconos de Data Dragon: runas, hechizos y objetos se reconocen aunque el juego esté en otro idioma
-        const icons = data.icons || { perks: {}, styles: {}, spells: {} };
-        const ddragonVer = data.ddragon_version || '14.21.1';
-        const itemIcon = (id) => `https://ddragon.leagueoflegends.com/cdn/${ddragonVer}/img/item/${Number(id)}.png`;
-        const iconImg = (url, cls) => url ? `<img class="${cls}" src="${escapeHtml(url)}" alt="" onerror="this.style.display='none'">` : '';
-        const iconPill = (name, url, extraStyle = '') => `
-            <span class="rune-pill icon-pill" style="${extraStyle}" title="${escapeHtml(name)}">
-                ${iconImg(url, 'icon-pill-img')}
-                ${escapeHtml(name)}
-            </span>`;
-
-        // Rama principal
-        document.getElementById('priStyleTitle').innerHTML = `${iconImg(icons.styles[pop.runes.primary_style_id], 'style-title-icon')}Rama Principal: ${escapeHtml(pop.runes.primary_style_name)}`;
-        document.getElementById('priRunesList').innerHTML = pop.runes.primary_runes.map(r => iconPill(r.name, icons.perks[r.id])).join('');
-
-        // Rama secundaria
-        document.getElementById('secStyleTitle').innerHTML = `${iconImg(icons.styles[pop.runes.sub_style_id], 'style-title-icon')}Rama Secundaria: ${escapeHtml(pop.runes.sub_style_name)}`;
-        document.getElementById('secRunesList').innerHTML = pop.runes.secondary_runes.map(r => iconPill(r.name, icons.perks[r.id])).join('');
-
-        // Shards
-        document.getElementById('modRunesList').innerHTML = pop.runes.shards.map(s => iconPill(s.name, icons.perks[s.id])).join('');
-
-        // Hechizos y habilidades
-        document.getElementById('sumsList').innerHTML = pop.summoner_spells.map(s => iconPill(s.name, icons.spells[s.id])).join('');
-        document.getElementById('skillsPill').innerText = `Maxeo: ${pop.skills.priority}`;
-
-        // Items
-        document.getElementById('startItemsList').innerHTML = pop.items.starting.map(i => iconPill(i.name, itemIcon(i.id))).join('');
-        document.getElementById('coreItemsList').innerHTML = pop.items.core.map(i => iconPill(i.name, itemIcon(i.id), 'border-color: #2563eb;')).join('');
+        const pref = desktop.prefs.favorites[data.champion];
+        currentLoadedBuild = {champion:data.champion, role, data};
+        byId('itemVariant').value = pref?.role === role && pref.items ? '1' : '0';
+        byId('runeVariant').value = pref?.role === role && pref.runes ? '1' : '0';
+        byId('applyMultiBuildsBtn').hidden = role === 'aram';
+        renderBuildChoice();
+        if (data.stale_at) showToast('Build guardada ' + formatSavedAt(data.stale_at) + '. Revisá el parche antes de aplicar.', 'info', 6500);
+        api().get_catalog(desktop.prefs.locale, data.champion).then(skills => {
+            if (reqId !== buildRequestId) return;
+            currentLoadedBuild.skills = skills;
+            renderBuildChoice();
+        }).catch(() => {});
     }).catch(err => {
         if (reqId !== buildRequestId) return;
         document.getElementById('buildEmptyState').innerHTML = `<h3 style="color: #ef4444;">Error al cargar la build</h3><p>${escapeHtml(err)}</p>`;
@@ -75,7 +46,7 @@ function loadBuild(champName, role = currentBuildRole) {
             const roleBtns = document.querySelectorAll('.build-role-btn');
             roleBtns.forEach(btn => {
                 const r = btn.getAttribute('data-role');
-                if (r === 'all') return;
+                if (r === 'all' || r === 'aram') return;
                 const isViable = roles.includes(r) || (r === 'mid' && roles.includes('middle')) || (r === 'adc' && roles.includes('bottom'));
                 if (isViable) {
                     btn.style.opacity = '1';
@@ -241,3 +212,76 @@ document.addEventListener('click', (event) => {
     }
     renderBuildCounters();
 });
+
+function buildChoice() {
+    return {role:currentLoadedBuild.role, items:byId('itemVariant').value==='1', runes:byId('runeVariant').value==='1'};
+}
+function sameChoice(a,b) {
+    return a?.role === b.role && a.items === b.items && a.runes === b.runes;
+}
+async function saveFavorite() {
+    if (!currentLoadedBuild) return;
+    const name = currentLoadedBuild.champion, choice = buildChoice();
+    const remove = sameChoice(desktop.prefs.favorites[name], choice);
+    if (!await api().save_favorite(name, choice.role, choice.items, choice.runes, remove)) {
+        showToast('No se pudo guardar la preferencia.', 'error');
+        return;
+    }
+    if (remove) delete desktop.prefs.favorites[name];
+    else desktop.prefs.favorites[name] = choice;
+    showToast(remove ? 'Favorito eliminado.' : 'Rol, runas y objetos guardados.', 'ok');
+    if (currentLoadedBuild) renderBuildChoice();
+    renderHome();
+}
+function renderBuildChoice() {
+    const {data,role,skills={}} = currentLoadedBuild;
+    const runes = desktop.catalog.runes || {};
+    const shards = desktop.prefs.locale === 'es_MX' ? {'Adaptive Force':'Fuerza adaptable','Attack Speed':'Velocidad de ataque','Ability Haste':'Aceleración de habilidad','Health':'Vida','Health Scaling':'Vida progresiva','Move Speed':'Velocidad de movimiento','Tenacity and Slow Resist':'Tenacidad y resistencia a ralentizaciones'} : {};
+    const choice = buildChoice();
+    const variant = data.highest_winrate || data.most_popular;
+    const page = choice.runes ? variant : data.most_popular;
+    const pop = {...(choice.items ? variant : data.most_popular), runes:page.runes, winrate:page.winrate, games:page.games};
+    currentLoadedBuild.runes = pop.runes;
+    const pref = desktop.prefs.favorites[data.champion];
+    byId('favoriteBtn').innerHTML = icon('star') + (sameChoice(pref,choice) ? 'Quitar favorito' : pref ? 'Actualizar favorito' : 'Guardar favorito');
+    document.getElementById('buildEmptyState').style.display = 'none';
+    document.getElementById('buildContent').style.display = 'block';
+
+    const displayRole = role && role !== 'all' ? ` (${roleName(role)})` : '';
+    document.getElementById('buildChampTitle').innerText = `${data.champion}${displayRole} - Runas`;
+    document.getElementById('buildWinrateBadge').innerText = `${pop.winrate}% WR (${pop.games.toLocaleString()} partidas)`;
+    document.getElementById('buildGamesCount').innerText = `${choice.items ? 'Mayor % de victorias' : 'Más usados'}`;
+
+    // Iconos de Data Dragon: runas, hechizos y objetos se reconocen aunque el juego esté en otro idioma
+    const icons = data.icons || { perks: {}, styles: {}, spells: {} };
+    const ddragonVer = data.ddragon_version || '14.21.1';
+    const itemIcon = (id) => `https://ddragon.leagueoflegends.com/cdn/${ddragonVer}/img/item/${Number(id)}.png`;
+    const iconImg = (url, cls) => url ? `<img class="${cls}" src="${escapeHtml(url)}" alt="" onerror="this.style.display='none'">` : '';
+    const iconPill = (name, url, extraStyle = '') => `
+        <span class="rune-pill icon-pill" style="${extraStyle}" title="${escapeHtml(name)}">
+            ${iconImg(url, 'icon-pill-img')}
+            ${escapeHtml(name)}
+        </span>`;
+
+    // Rama principal
+    document.getElementById('priStyleTitle').innerHTML = `${iconImg(icons.styles[pop.runes.primary_style_id], 'style-title-icon')}Rama Principal: ${escapeHtml(runes[pop.runes.primary_style_id] || pop.runes.primary_style_name)}`;
+    document.getElementById('priRunesList').innerHTML = pop.runes.primary_runes.map(r => iconPill(runes[r.id] || r.name, icons.perks[r.id])).join('');
+
+    // Rama secundaria
+    document.getElementById('secStyleTitle').innerHTML = `${iconImg(icons.styles[pop.runes.sub_style_id], 'style-title-icon')}Rama Secundaria: ${escapeHtml(runes[pop.runes.sub_style_id] || pop.runes.sub_style_name)}`;
+    document.getElementById('secRunesList').innerHTML = pop.runes.secondary_runes.map(r => iconPill(runes[r.id] || r.name, icons.perks[r.id])).join('');
+
+    // Shards
+    document.getElementById('modRunesList').innerHTML = pop.runes.shards.map(s => iconPill(shards[s.name] || s.name, icons.perks[s.id])).join('');
+
+    // Hechizos y habilidades
+    document.getElementById('sumsList').innerHTML = pop.summoner_spells.map(s => iconPill(desktop.catalog.spells?.[s.id] || s.name, icons.spells[s.id])).join('');
+    document.getElementById('skillsPill').innerText = `Prioridad · ${pop.skills.priority.split('').filter(k=>'QWER'.includes(k)).map(k=>skills[k] ? k+' '+skills[k] : k).join(' › ')}`;
+
+    // Items
+    document.getElementById('startItemsList').innerHTML = [...new Map(pop.items.starting.map(i=>[i.id,i])).values()].map(i => {
+        const count = pop.items.starting.filter(j=>j.id===i.id).reduce((n,j)=>n+(Number(j.count)||1),0);
+        return iconPill((count>1 ? count+' × ' : '')+itemName(i), itemIcon(i.id));
+    }).join('');
+    document.getElementById('coreItemsList').innerHTML = pop.items.core.map(i => iconPill(itemName(i), itemIcon(i.id), 'border-color: #2563eb;')).join('');
+}

@@ -21,6 +21,7 @@ function onPyWebViewReady() {
     if (pywebviewInitialized || !window.pywebview || !window.pywebview.api) return;
     pywebviewInitialized = true;
     console.log("[+] PyWebView API conectado exitosamente.");
+    startDesktop();
     loadTierlist('all');
     checkLoLStatus();
     loadRiotKeyStatus();
@@ -45,6 +46,7 @@ function onPyWebViewReady() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+    initDesktop();
     initTabs();
     initSidebar();
     initLaneFilters();
@@ -145,6 +147,7 @@ function showToast(message, type = 'info', duration = 3800) {
 
 // Cambio unificado de pestaña
 function activateTab(tabId) {
+    onDesktopTab(tabId);
     const tabs = document.querySelectorAll('.nav-tab');
     const panes = document.querySelectorAll('.tab-pane');
     tabs.forEach(t => t.classList.toggle('active', t.getAttribute('data-tab') === tabId));
@@ -240,7 +243,8 @@ function initSearch() {
     const handleSearch = () => {
         const query = input.value.trim();
         if (query) {
-            loadBuild(query, currentBuildRole);
+            const name = [...knownChampionNames].find(n => n.toLowerCase() === query.toLowerCase()) || query;
+            switchToBuild(name, desktop.prefs.favorites[name]?.role || currentBuildRole);
         }
     };
 
@@ -249,47 +253,20 @@ function initSearch() {
         if (e.key === 'Enter') handleSearch();
     });
 
-    // Botón: Inyectar Runas y Build del Rol Actual
-    const applyBtn = document.getElementById('applyRunesBtn');
-    applyBtn.addEventListener('click', () => {
-        if (!currentLoadedBuild || !window.pywebview || !window.pywebview.api) return;
-        const champName = currentLoadedBuild.champion;
-        const role = currentBuildRole || 'all';
-        applyBtn.disabled = true;
-        window.pywebview.api.apply_runes_and_items(champName, role, false).then(success => {
-            applyBtn.disabled = false;
-            if (success) {
-                showToast(`Runas y Build (${role.toUpperCase()}) para ${champName} aplicadas. Pulsa P en el juego para ver los objetos.`, 'ok');
-            } else {
-                showToast('No se pudo aplicar. Asegúrate de tener el cliente de LoL abierto.', 'error');
-            }
-        }).catch(() => {
-            applyBtn.disabled = false;
-            showToast('Error al aplicar las runas y objetos.', 'error');
-        });
-    });
-
-    // Botón: Inyectar Todas las Builds del Campeón (Multi-Rol / Flex)
-    const multiBtn = document.getElementById('applyMultiBuildsBtn');
-    if (multiBtn) {
-        multiBtn.addEventListener('click', () => {
-            if (!currentLoadedBuild || !window.pywebview || !window.pywebview.api) return;
-            const champName = currentLoadedBuild.champion;
-            const role = currentBuildRole || 'all';
-            multiBtn.disabled = true;
-            window.pywebview.api.apply_runes_and_items(champName, role, true).then(success => {
-                multiBtn.disabled = false;
-                if (success) {
-                    showToast(`Todas las builds viables de ${champName} fueron inyectadas a la tienda (tecla P).`, 'ok');
-                } else {
-                    showToast('No se pudo aplicar. Asegúrate de tener el cliente de LoL abierto.', 'error');
-                }
-            }).catch(() => {
-                multiBtn.disabled = false;
-                showToast('Error al inyectar las builds multi-rol.', 'error');
-            });
-        });
-    }
+    const buttons = ['applyRunesBtn', 'applyMultiBuildsBtn'].map(id => document.getElementById(id));
+    buttons.forEach((button, index) => button.addEventListener('click', async () => {
+        if (!currentLoadedBuild || !window.pywebview?.api) return;
+        buttons.forEach(b => b.disabled = true);
+        try {
+            const {champion, role} = currentLoadedBuild;
+            const result = await window.pywebview.api.apply_runes_and_items(champion, role, index === 1, buildChoice());
+            showToast(result.message, result.ok ? 'ok' : 'error', 6000);
+        } catch {
+            showToast('Error al comunicar con el cliente.', 'error');
+        } finally {
+            buttons.forEach(b => b.disabled = false);
+        }
+    }));
 
     document.getElementById('refreshLobbyBtn').addEventListener('click', () => refreshLobby(true));
 }

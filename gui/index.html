@@ -17,17 +17,18 @@
     <link rel="stylesheet" href="css/picks.css">
     <link rel="stylesheet" href="css/verdict.css">
     <link rel="stylesheet" href="css/livebuild.css">
+    <link rel="stylesheet" href="css/desktop.css">
 </head>
 <body>
     <!-- Encabezado Superior -->
     <header>
         <div class="header-left-group">
             <button class="sidebar-toggle-btn" id="sidebarToggleBtn" title="Alternar Menú Lateral">
-                <span class="hamburger-icon">☰</span>
+                <span data-icon="menu"></span>
             </button>
             <div class="brand">
-                <div class="brand-logo">LC</div>
-                <div class="brand-title">LOL COMPANION</div>
+                <div class="crest" data-icon="crest"></div>
+                <div class="brand-title">LoL <b>Companion</b></div>
             </div>
         </div>
 
@@ -37,24 +38,7 @@
                 <span id="clientStatusText">Buscando LoL...</span>
             </div>
 
-            <!-- Selector de Tecla Rápida para Superponer la App -->
-            <div class="hotkey-pill-container" title="Presiona esta combinación para traer la app al frente sobre el juego o minimizarla">
-                <span class="hotkey-pill-label">⌨️ Superponer App:</span>
-                <select class="hotkey-selector" id="hotkeySelector">
-                    <option value="ctrl+shift+x">Ctrl + Shift + X (Recomendado)</option>
-                    <option value="ctrl+x">Ctrl + X (bloquea "Cortar")</option>
-                    <option value="ctrl+o">Ctrl + O</option>
-                    <option value="alt+x">Alt + X</option>
-                    <option value="alt+o">Alt + O</option>
-                    <option value="f2">F2</option>
-                    <option value="f3">F3</option>
-                    <option value="f6">F6</option>
-                    <option value="f9">F9</option>
-                    <option value="shift+tab">Shift + Tab</option>
-                    <option value="ctrl+space">Ctrl + Espacio</option>
-                </select>
-            </div>
-
+            <button class="desk-btn" id="compactBtn" title="Alternar la vista compacta de partida"><span data-icon="compact"></span><span id="compactLabel">Vista compacta</span></button>
             <!-- Switch Auto-Runas -->
             <div class="toggle-container" id="autoRuneToggle" role="switch" aria-checked="true" tabindex="0" title="Aplica las mejores runas de Lolalytics (y las de la IA al cerrarse el draft) al fijar campeón">
                 <span style="font-size: 12px; font-weight: 600; color: #94a3b8;">Auto-Runas</span>
@@ -70,49 +54,119 @@
         <!-- Barra Lateral de Navegación (Sidebar Desplegable) -->
         <aside class="app-sidebar" id="appSidebar">
             <div class="sidebar-nav">
-                <button class="nav-tab active" data-tab="tierlist-tab" title="Meta & Tier List">
-                    <span class="nav-icon">🏆</span>
-                    <span class="nav-text">Meta & Tier List</span>
-                </button>
-                <button class="nav-tab" data-tab="build-tab" title="Builds & Runas">
-                    <span class="nav-icon">⚡</span>
-                    <span class="nav-text">Builds & Runas</span>
-                </button>
-                <button class="nav-tab" data-tab="scout-tab" title="Scouting de Lobby">
-                    <span class="nav-icon">👥</span>
-                    <span class="nav-text">Scouting de Lobby</span>
-                    <span class="nav-live-badge" id="scoutLiveBadge"></span>
-                </button>
-                <button class="nav-tab" data-tab="matchup-tab" title="Matchups & Counters">
-                    <span class="nav-icon">🥊</span>
-                    <span class="nav-text">Matchups & Counters</span>
-                </button>
-                <button class="nav-tab" data-tab="profile-tab" title="Mi Perfil & Historial">
-                    <span class="nav-icon">👤</span>
-                    <span class="nav-text">Mi Perfil (OP.GG)</span>
-                </button>
+<div class="nav-label">Jugar</div>
+                <button class="nav-tab active" data-tab="home-tab" title="Inicio">
+                    <span class="nav-icon" data-icon="home"></span><span class="nav-text">Inicio</span></button>
+                <button class="nav-tab" data-tab="tierlist-tab" title="Meta por rol">
+                    <span class="nav-icon" data-icon="tiers"></span><span class="nav-text">Meta por rol</span></button>
+                <button class="nav-tab" data-tab="build-tab" title="Builds y runas">
+                    <span class="nav-icon" data-icon="layers"></span><span class="nav-text">Builds y runas</span></button>
+                <button class="nav-tab" data-tab="matchup-tab" title="Enfrentamientos">
+                    <span class="nav-icon" data-icon="swords"></span><span class="nav-text">Enfrentamientos</span></button>
+                <button class="nav-tab" data-tab="scout-tab" title="Partida">
+                    <span class="nav-icon" data-icon="live"></span><span class="nav-text">Partida</span><span class="nav-live-badge" id="scoutLiveBadge"></span></button>
+<div class="nav-label">Tu cuenta</div>
+                <button class="nav-tab" data-tab="progress-tab" title="Progreso">
+                    <span class="nav-icon" data-icon="chart"></span><span class="nav-text">Progreso</span></button>
+                <button class="nav-tab" data-tab="profile-tab" title="Mi perfil">
+                    <span class="nav-icon" data-icon="user"></span><span class="nav-text">Mi perfil</span></button>
+<div class="nav-label">Aplicación</div>
+                <button class="nav-tab" data-tab="demo-tab" title="Demostración">
+                    <span class="nav-icon" data-icon="play"></span><span class="nav-text">Demostración</span></button>
+                <button class="nav-tab" data-tab="settings-tab" title="Ajustes">
+                    <span class="nav-icon" data-icon="settings"></span><span class="nav-text">Ajustes</span></button>
             </div>
 
             <div class="sidebar-footer">
                 <button class="sidebar-collapse-btn" id="sidebarCollapseBtn" title="Contraer / Expandir menú lateral">
                     <span id="collapseIcon">◀</span>
-                    <span class="nav-text" style="font-size: 12px; color: #94a3b8; font-weight: 600;">Minimizar Menú</span>
+                    <span class="nav-text" style="font-size: 12px; color: #94a3b8; font-weight: 600;">Contraer menú</span>
                 </button>
             </div>
         </aside>
 
         <!-- Contenedor Principal de Pantallas -->
         <main class="main-content">
+        <section class="tab-pane active desk" id="home-tab">
+            <div class="hero">
+                <div class="eyebrow" id="homePatch">LEAGUE OF LEGENDS</div>
+                <h1 id="homeName">Prepará tu partida</h1>
+                <p id="homeIntro">Buscá un campeón para ver sus runas, objetos y rivales.</p>
+                <form id="homeSearch"><span data-icon="search"></span><input list="championsDatalist" aria-label="Buscar campeón" id="homeChamp" autocomplete="off" placeholder="Buscar campeón…" required><button class="desk-btn primary">Ver build <span data-icon="arrow"></span></button></form>
+            </div>
+            <div id="homeBody" aria-live="polite"></div>
+        </section>
+        <section class="tab-pane desk" id="progress-tab">
+            <div class="desk-head"><h1>Tu progreso</h1><select id="range" aria-label="Período"><option value="0">Últimas 20 partidas</option><option value="7">Últimos 7 días</option><option value="30">Últimos 30 días</option></select></div>
+            <div id="progressContent"></div>
+        </section>
+        <section class="tab-pane desk" id="demo-tab"><div id="demoContent"></div></section>
+        <section class="tab-pane desk" id="settings-tab">
+            <div class="desk-head"><h1>Ajustes</h1><span id="appVersion"></span></div>
+            <div class="panel row spread">            <!-- Selector de Tecla Rápida para Superponer la App -->
+            <div class="hotkey-pill-container" title="Presiona esta combinación para traer la app al frente sobre el juego o minimizarla">
+                <span class="hotkey-pill-label">Atajo global</span>
+                <select class="hotkey-selector" id="hotkeySelector">
+                    <option value="ctrl+shift+x">Ctrl + Shift + X (Recomendado)</option>
+                    <option value="ctrl+o">Ctrl + O</option>
+                    <option value="alt+x">Alt + X</option>
+                    <option value="alt+o">Alt + O</option>
+                    <option value="f2">F2</option>
+                    <option value="f3">F3</option>
+                    <option value="f6">F6</option>
+                    <option value="f9">F9</option>
+                    <option value="shift+tab">Shift + Tab</option>
+                    <option value="ctrl+space">Ctrl + Espacio</option>
+                </select>
+            </div>
+
+                <label>Objetos y habilidades <select id="locale"><option value="es_MX">Español latino</option><option value="en_US">English</option></select></label>
+            </div>
+            <div class="panel">
+                <div class="desk-head"><h2>Conexiones</h2><div class="row"><button class="rk-btn" id="aiKeyBtn">IA</button><button class="rk-btn" id="riotKeyBtn">Riot API</button></div></div>
+                <p>Configurá el proveedor de IA, consultá su historial o vinculá la API de Riot. Ambas conexiones son opcionales.</p>
+            <!-- Configuración de la IA (Claude o Gemini): keys, modelo e historial de resultados -->
+            <div id="aiKeyPanel" class="rk-panel" style="display: none;">
+                <div class="rk-status" id="aiKeyStatusText">Comprobando...</div>
+                <div class="rk-keys" id="aiKeysText"></div>
+                <div class="rk-form">
+                    <label class="rk-label" for="aiModelSelect">Modelo</label>
+                    <select id="aiModelSelect" class="rk-select" disabled></select>
+                </div>
+                <div class="rk-form">
+                    <input type="password" id="aiKeyInput" placeholder="Pega la clave de Claude (sk-ant-...) o la de Gemini: la app reconoce cuál es" autocomplete="off">
+                    <button class="gp-btn" id="aiKeySaveBtn">Guardar</button>
+                </div>
+                <div class="rk-help">La IA recomienda picks y analiza el draft en la selección de campeones, y escribe la estrategia en la pantalla de carga. La clave de Gemini se crea gratis en aistudio.google.com (con límites de uso). La de Claude, en console.anthropic.com → API Keys después de cargar saldo (de pago; no hace falta instalar nada). Windows protege las claves en tu cuenta.</div>
+                <div class="rk-history" id="aiHistory"></div>
+            </div>
+
+            <!-- Configuración de la API clave de Riot -->
+            <div id="riotKeyPanel" class="rk-panel" style="display: none;">
+                <div class="rk-status" id="riotKeyStatusText">Comprobando...</div>
+                <div class="rk-form">
+                    <input type="password" id="riotKeyInput" placeholder="RGAPI-..." autocomplete="off">
+                    <button class="gp-btn" id="riotKeySaveBtn">Guardar</button>
+                </div>
+                <div class="rk-help">Se consigue en developer.riotgames.com. Las claves de desarrollo caducan cada 24 h; una «Personal API Key» (se pide en el mismo portal) no caduca. Windows protege la clave en tu cuenta. Guardar vacío la quita.</div>
+            </div>
+
+
+            </div>
+            <div class="panel"><h2>Consumo de IA · mes actual</h2><div id="usage"></div></div>
+            <div class="panel"><div class="desk-head"><h2>Actualizaciones</h2><button class="desk-btn" id="updateBtn">Buscar en GitHub</button></div><p id="updateText">Las descargas se abren en el navegador. La instalación es manual.</p></div>
+            <p class="legal">LoL Companion isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.</p>
+        </section>
         <!-- PESTAÑA 1: TIER LIST (LOLALYTICS) -->
-        <section class="tab-pane active" id="tierlist-tab">
+        <section class="tab-pane" id="tierlist-tab">
             <div class="tierlist-controls">
                 <div class="lane-filters">
                     <button class="lane-btn active" data-lane="all">General</button>
                     <button class="lane-btn" data-lane="top">Top</button>
-                    <button class="lane-btn" data-lane="jungle">Jungle</button>
+                    <button class="lane-btn" data-lane="jungle">Jungla</button>
                     <button class="lane-btn" data-lane="middle">Mid</button>
                     <button class="lane-btn" data-lane="bottom">ADC</button>
-                    <button class="lane-btn" data-lane="support">Support</button>
+                    <button class="lane-btn" data-lane="support">Soporte</button>
                 </div>
                 <div class="tierlist-right-controls">
                     <input type="text" class="tier-search-input" id="tierSearchInput" placeholder="Filtrar campeón..." autocomplete="off">
@@ -124,13 +178,13 @@
                 <table class="meta-tier-table">
                     <thead>
                         <tr>
-                            <th class="col-rank" data-sort="rank" title="Ordenar por Clasificación">Rank <span class="sort-icon">⇅</span></th>
+                            <th class="col-rank" data-sort="rank" title="Ordenar por Clasificación">Puesto por rol <span class="sort-icon">⇅</span></th>
                             <th class="col-tier" data-sort="tier" title="Ordenar por Nivel / Tier">Tier <span class="sort-icon">⇅</span></th>
                             <th class="col-champ" data-sort="name" title="Ordenar Alfabéticamente por Campeón">Campeón <span class="sort-icon">⇅</span></th>
                             <th class="col-lane" data-sort="lane" title="Ordenar por Rol / Línea">Rol <span class="sort-icon">⇅</span></th>
-                            <th class="col-wr" data-sort="winrate" title="Ordenar por Win Rate">Win Rate <span class="sort-icon">⇅</span></th>
-                            <th class="col-pr" data-sort="pickrate" title="Ordenar por Pick Rate">Pick Rate <span class="sort-icon">⇅</span></th>
-                            <th class="col-br" data-sort="banrate" title="Ordenar por Ban Rate">Ban Rate <span class="sort-icon">⇅</span></th>
+                            <th class="col-wr" data-sort="winrate" title="Ordenar por Win Rate">Victorias <span class="sort-icon">⇅</span></th>
+                            <th class="col-pr" data-sort="pickrate" title="Ordenar por Pick Rate">Selección <span class="sort-icon">⇅</span></th>
+                            <th class="col-br" data-sort="banrate" title="Ordenar por Ban Rate">Bloqueo <span class="sort-icon">⇅</span></th>
                         </tr>
                     </thead>
                     <tbody id="tierTableBody">
@@ -157,14 +211,20 @@
                 <div class="lane-filters" style="margin-bottom: 0;">
                     <button class="build-role-btn active" data-role="all">General</button>
                     <button class="build-role-btn" data-role="top">Top</button>
-                    <button class="build-role-btn" data-role="jungle">Jungle</button>
+                    <button class="build-role-btn" data-role="jungle">Jungla</button>
                     <button class="build-role-btn" data-role="middle">Mid</button>
                     <button class="build-role-btn" data-role="bottom">ADC</button>
-                    <button class="build-role-btn" data-role="support">Support</button>
+                    <button class="build-role-btn" data-role="support">Soporte</button>
+                    <button class="build-role-btn" data-role="aram">ARAM</button>
                 </div>
             </div>
 
             <div id="buildContent" style="display: none;">
+                <div class="panel row spread" id="buildPref">
+                    <label>Objetos <select id="itemVariant"><option value="0">Más usados</option><option value="1">Mayor % de victorias</option></select></label>
+                    <label>Runas <select id="runeVariant"><option value="0">Más usadas</option><option value="1">Mayor % de victorias</option></select></label>
+                    <button class="desk-btn" id="favoriteBtn"></button>
+                </div>
                 <div class="build-grid">
                     <!-- Tarjeta: Runas -->
                     <div class="build-card">
@@ -183,21 +243,21 @@
                                 <div class="rune-item-list" id="secRunesList"></div>
                             </div>
                             <div class="rune-group">
-                                <div class="rune-group-title">Fragmentos (Shards)</div>
+                                <div class="rune-group-title">Fragmentos</div>
                                 <div class="rune-item-list" id="modRunesList"></div>
                             </div>
                         </div>
 
                         <div style="display: flex; gap: 8px; margin-top: 14px;">
-                            <button class="btn-primary" id="applyRunesBtn" style="flex: 1.2; font-size: 12px; padding: 10px 12px; margin-top: 0;">⚡ Inyectar Runas & Build Actual</button>
-                            <button class="btn-secondary" id="applyMultiBuildsBtn" style="flex: 1; font-size: 12px; padding: 10px 12px;" title="Inyecta los conjuntos de todos los roles viables del campeón (ej: Mid + Support) a la tienda">📦 Inyectar Todas las Builds</button>
+                            <button class="btn-primary" id="applyRunesBtn" style="flex: 1.2; font-size: 12px; padding: 10px 12px; margin-top: 0;">Aplicar runas y build</button>
+                            <button class="btn-secondary" id="applyMultiBuildsBtn" style="flex: 1; font-size: 12px; padding: 10px 12px;" title="Aplica las runas y los conjuntos de todos los roles viables del campeón (ej: Mid + Support) a la tienda">Aplicar todos los roles</button>
                         </div>
                     </div>
 
                     <!-- Tarjeta: Hechizos, Habilidades y Objetos -->
                     <div class="build-card">
                         <div class="card-title">
-                            <span>Objetos & Habilidades</span>
+                            <span>Objetos y habilidades</span>
                             <span style="font-size: 13px; color: #94a3b8;" id="buildGamesCount">Partidas</span>
                         </div>
 
@@ -215,7 +275,7 @@
                         </div>
 
                         <div class="rune-group">
-                            <div class="rune-group-title">Core Build (3 Primeros Objetos)</div>
+                            <div class="rune-group-title">Objetos principales</div>
                             <div class="rune-item-list" id="coreItemsList"></div>
                         </div>
                     </div>
@@ -241,40 +301,12 @@
         <section class="tab-pane" id="scout-tab">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
                 <div>
-                    <h2 style="font-size: 18px; font-weight: 700;">Scouting de Partida en Tiempo Real</h2>
+                    <h2 id="scoutPhaseTitle" style="font-size: 18px; font-weight: 700;">Partida</h2>
                     <p style="font-size: 12px; color: #94a3b8;" id="scoutPhaseSubtitle">Monitoreando Selección de Campeones y Pantalla de Carga...</p>
                 </div>
                 <div style="display: flex; gap: 8px;">
-                    <button class="rk-btn" id="aiKeyBtn" title="Configurar la IA (Claude o Gemini): keys, modelo e historial">🧠 IA</button>
-                    <button class="rk-btn" id="riotKeyBtn" title="Configurar la API key de Riot">🔑 Riot API</button>
                     <button class="btn-primary" style="width: auto; padding: 8px 18px;" id="refreshLobbyBtn">Actualizar Partida</button>
                 </div>
-            </div>
-
-            <!-- Configuración de la IA (Claude o Gemini): keys, modelo e historial de resultados -->
-            <div id="aiKeyPanel" class="rk-panel" style="display: none;">
-                <div class="rk-status" id="aiKeyStatusText">Comprobando...</div>
-                <div class="rk-keys" id="aiKeysText"></div>
-                <div class="rk-form">
-                    <label class="rk-label" for="aiModelSelect">Modelo</label>
-                    <select id="aiModelSelect" class="rk-select" disabled></select>
-                </div>
-                <div class="rk-form">
-                    <input type="password" id="aiKeyInput" placeholder="Pega la key de Claude (sk-ant-...) o la de Gemini: la app reconoce cuál es" autocomplete="off">
-                    <button class="gp-btn" id="aiKeySaveBtn">Guardar</button>
-                </div>
-                <div class="rk-help">La IA recomienda picks y analiza el draft en la selección de campeones, y escribe la estrategia en la pantalla de carga. La key de Gemini se crea gratis en aistudio.google.com (con límites de uso). La de Claude, en console.anthropic.com → API Keys después de cargar saldo (de pago; no hace falta instalar nada). Las keys se guardan solo en tu config.json local.</div>
-                <div class="rk-history" id="aiHistory"></div>
-            </div>
-
-            <!-- Configuración de la API key de Riot -->
-            <div id="riotKeyPanel" class="rk-panel" style="display: none;">
-                <div class="rk-status" id="riotKeyStatusText">Comprobando...</div>
-                <div class="rk-form">
-                    <input type="password" id="riotKeyInput" placeholder="RGAPI-..." autocomplete="off">
-                    <button class="gp-btn" id="riotKeySaveBtn">Guardar</button>
-                </div>
-                <div class="rk-help">Se consigue en developer.riotgames.com. Las keys de desarrollo caducan cada 24 h; una «Personal API Key» (se pide en el mismo portal) no caduca. Se guarda solo en tu config.json local. Guardar vacío la quita.</div>
             </div>
 
             <div id="scoutPhaseAlert" style="display: none; background: #1e293b; border-left: 4px solid #38bdf8; padding: 10px 16px; border-radius: 6px; margin-bottom: 16px; font-size: 13px;">
@@ -315,13 +347,13 @@
                     </div>
 
                     <h3 style="font-size: 14px; font-weight: 700; color: #38bdf8; margin-bottom: 12px; display: flex; align-items: center; gap: 8px;">
-                        <span>🔵 TU EQUIPO (ALIADOS)</span>
+                        <span>TU EQUIPO</span>
                     </h3>
                     <div class="scout-cards-container" id="alliesCardsContainer" style="margin-bottom: 24px;"></div>
 
                     <div id="enemiesSection" style="display: none;">
                         <h3 style="font-size: 14px; font-weight: 700; color: #f43f5e; margin-bottom: 12px; display: flex; align-items: center; gap: 8px;">
-                            <span>🔴 EQUIPO RIVAL (ENEMIGOS)</span>
+                            <span>EQUIPO RIVAL</span>
                         </h3>
                         <div class="scout-cards-container" id="enemiesCardsContainer"></div>
                     </div>
@@ -333,12 +365,12 @@
         <section class="tab-pane" id="matchup-tab">
             <div style="display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 20px;">
                 <div>
-                    <h2 style="font-size: 18px; font-weight: 700;">🥊 Análisis de Matchup y Counters en Vivo</h2>
+                    <h2 style="font-size: 18px; font-weight: 700;">Enfrentamientos</h2>
                     <p style="font-size: 12px; color: #94a3b8;">Estadísticas directas de Lolalytics: ventaja de línea, picos de poder y mejores counters.</p>
                 </div>
                 <div class="subnav-modes">
-                    <button class="subnav-btn active" id="mode1v1Btn">🥊 Comparador 1 vs 1</button>
-                    <button class="subnav-btn" id="modeCountersBtn">🛡️ Explorador de Counters</button>
+                    <button class="subnav-btn active" id="mode1v1Btn">Comparar 1 vs. 1</button>
+                    <button class="subnav-btn" id="modeCountersBtn">Explorar rivales</button>
                 </div>
             </div>
 
@@ -416,7 +448,7 @@
                     <div class="opgg-card" style="margin-bottom: 14px;">
                         <div class="opgg-card-title">Ranked Solo/Duo</div>
                         <div class="ranked-tier-card" id="profileSoloqCard">
-                            <div class="ranked-tier-icon" id="profileSoloqIcon">🏆</div>
+                            <div class="ranked-tier-icon" id="profileSoloqIcon" data-icon="tiers"></div>
                             <div class="ranked-tier-details">
                                 <div class="ranked-tier-name" id="profileSoloqTier">UNRANKED</div>
                                 <div class="ranked-tier-lp" id="profileSoloqLp">0 LP</div>
@@ -429,7 +461,7 @@
                     <div class="opgg-card" style="margin-bottom: 14px;">
                         <div class="opgg-card-title">Ranked Flex</div>
                         <div class="ranked-tier-card" id="profileFlexCard">
-                            <div class="ranked-tier-icon" id="profileFlexIcon">🛡️</div>
+                            <div class="ranked-tier-icon" id="profileFlexIcon" data-icon="layers"></div>
                             <div class="ranked-tier-details">
                                 <div class="ranked-tier-name" id="profileFlexTier">UNRANKED</div>
                                 <div class="ranked-tier-lp" id="profileFlexLp">0 LP</div>
@@ -488,6 +520,8 @@
     <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
     <!-- Scripts clásicos (no módulos): comparten estado global y se cargan en este orden -->
+    <script src="js/desktop.js"></script>
+    <script src="js/insights.js"></script>
     <script src="js/core.js"></script>
     <script src="js/tierlist.js"></script>
     <script src="js/builds.js"></script>

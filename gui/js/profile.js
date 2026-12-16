@@ -45,6 +45,8 @@ function loadUserProfile() {
         }
 
         cachedProfileData = data;
+        desktop.profile = data;
+        renderHome();
         if (emptyState) emptyState.style.display = 'none';
         if (mainContent) mainContent.style.display = 'grid';
         renderProfileCacheNote(data);
@@ -53,6 +55,7 @@ function loadUserProfile() {
         loadPostGameAutopsy();
     }).catch(err => {
         console.error("[!] Error cargando perfil:", err);
+        if (sumNameEl) sumNameEl.textContent = "Perfil no disponible";
         if (emptyState) emptyState.style.display = 'block';
         if (mainContent) mainContent.style.display = 'none';
     });

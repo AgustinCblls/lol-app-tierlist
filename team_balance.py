@@ -162,23 +162,23 @@ def calculate_team_balance(allies: List[Dict[str, Any]], enemies: List[Dict[str,
 
     # Determinar Veredicto Táctico
     if ally_prob >= 56.0:
-        verdict_title = f"🌟 Gran Ventaja para Tu Equipo (+{round(ally_prob - 50.0, 1)}%)"
+        verdict_title = f"🌟 Gran Ventaja para Tu Equipo (+{round(ally_prob - 50.0, 1)} pts)"
         verdict_desc = f"Tu escuadra supera al rival en consistencia (Winrate medio {avg_ally_wr}% vs {avg_enemy_wr}%) y cuenta con mejor inercia competitiva."
         verdict_type = "ally_dominant"
     elif ally_prob >= 51.5:
-        verdict_title = f"🔵 Ligera Ventaja para Tu Equipo (+{round(ally_prob - 50.0, 1)}%)"
+        verdict_title = f"🔵 Ligera Ventaja para Tu Equipo (+{round(ally_prob - 50.0, 1)} pts)"
         verdict_desc = f"Matchup favorable en estadísticas individuales. Mantén la calma en juego temprano y asegura objetivos."
         verdict_type = "ally_favored"
     elif 48.5 <= ally_prob < 51.5:
-        verdict_title = "⚖️ Partida Altamente Equilibrada (50 / 50)"
+        verdict_title = "⚖️ Partida Altamente Equilibrada (sin ventaja clara)"
         verdict_desc = "Fuerzas muy parejas entre ambas escuadras. La partida se definirá por la toma del Dragón/Heraldo y escaramuzas de equipo."
         verdict_type = "balanced"
     elif ally_prob <= 44.0:
-        verdict_title = f"🔴 Ventaja Estadística para el Rival (+{round(enemy_prob - 50.0, 1)}%)"
-        verdict_desc = f"El equipo enemigo cuenta con mayor racha o MMR promedio ({avg_enemy_wr}% WR rival). Juega agrupado y castiga sus sobreextensiones."
+        verdict_title = f"🔴 Ventaja Estadística para el Rival (+{round(enemy_prob - 50.0, 1)} pts)"
+        verdict_desc = f"El equipo enemigo cuenta con mejores indicadores recientes ({avg_enemy_wr}% WR rival). Juega agrupado y castiga sus sobreextensiones."
         verdict_type = "enemy_dominant"
     else:
-        verdict_title = f"🟡 Ligera Ventaja Rival (+{round(enemy_prob - 50.0, 1)}%)"
+        verdict_title = f"🟡 Ligera Ventaja Rival (+{round(enemy_prob - 50.0, 1)} pts)"
         verdict_desc = "El rival presenta un rendimiento ligeramente superior. Evita peleas innecesarias antes de alcanzar los picos de objetos."
         verdict_type = "enemy_favored"
 

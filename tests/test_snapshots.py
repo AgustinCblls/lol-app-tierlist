@@ -149,3 +149,36 @@ def test_waits_for_confirmed_positions_before_spending_the_call(tmp_path):
     assert api.get_game_plan()["status"] == "waiting" and calls == []
     api._auto_plan["seen"] -= app_gui.AppAPI.POSITION_WAIT_SECONDS   # pasó el tiempo de espera
     assert api.get_game_plan()["status"] == "ok" and calls == [False]
+
+
+def test_archive_even_forced_is_read_only_and_new_game_id_resets_plan(tmp_path):
+    scout = [{**GAME, "game_id": 41}]
+    api = make_api(tmp_path, scout=scout)
+    calls = []
+    api._game_plan = SimpleNamespace(get_plan=lambda s, force=False: calls.append(force) or PLAN)
+    api.get_lobby_scout()
+    api.get_game_plan()
+    scout[0] = {"status": "idle"}
+    api.get_lobby_scout()
+    assert api.get_game_plan(force=True)["cached"] and not api.inject_ai_item_set()["ok"]
+    assert calls == [False]
+    scout[0] = {**GAME, "game_id": 42}
+    api.get_lobby_scout()
+    assert not api.clear_last_game()
+    api.get_game_plan()
+    assert calls == [False, False]
+
+
+def test_delayed_plan_cannot_overwrite_next_match(tmp_path):
+    scout = [{**GAME, "game_id": 41}]
+    api = make_api(tmp_path, scout=scout)
+    api.get_lobby_scout()
+
+    def delayed(s, force=False):
+        scout[0] = {**GAME, "game_id": 42}
+        api.get_lobby_scout()
+        return PLAN
+
+    api._game_plan = SimpleNamespace(get_plan=delayed)
+    assert api.get_game_plan()["status"] == "waiting"
+    assert api._game_snapshot.load()["data"]["game_plan"] is None

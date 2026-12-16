@@ -1,5 +1,10 @@
 // 3. Comprobar conexion con el LoL local
 let statusCheckInFlight = false;
+let lastInstallNotice = 0;
+
+// Tooltip de los banners cuando el rival de línea se deduce (el cliente no muestra las posiciones rivales)
+const RIVAL_INFERRED_HELP = 'El cliente no muestra en qué línea va cada rival: se deduce por los campeones que eligieron, '
+    + 'como en el asesor de picks. Si tu rival de línea todavía no eligió, no aparece ningún banner.';
 
 function updateScoutLiveBadge(phase) {
     const badge = document.getElementById('scoutLiveBadge');
@@ -23,9 +28,18 @@ function checkLoLStatus() {
     window.pywebview.api.get_client_status().then(status => {
         statusCheckInFlight = false;
         if (!status) return;
+        const notice = status.apply_notice;
+        if (notice && notice.at > lastInstallNotice && Date.now() / 1000 - notice.at < 30) {
+            lastInstallNotice = notice.at;
+            showToast(notice.message, notice.ok ? 'ok' : 'error', 6000);
+        }
         const dot = document.getElementById('clientStatusDot');
         const text = document.getElementById('clientStatusText');
 
+        if (lastScoutedPhase !== null && ((!desktop.connected && status.connected) || (lastScoutedPhase === 'in_game' && !status.in_game))) {
+            refreshHomeProfile();
+        }
+        desktop.connected = status.connected;
         if (status.connected) {
             dot.classList.add('connected');
             text.innerText = `${status.summoner_name} (${status.soloq_rank})`;
@@ -53,7 +67,7 @@ function checkLoLStatus() {
             if (scoutTabActive) refreshLobby();
         } else if (currentPhase === 'in_game' && scoutTabActive && ++inGameTicks % 10 === 0) {
             // En partida, cada ~30 s: recoge las posiciones reales de los rivales cuando el juego las publica
-            // (en la pantalla de carga pueden faltar); si cambian, la estrategia se regenera sola
+            // Si cambian, se informa al usuario sin cobrar otra estrategia.
             refreshLobby();
         } else if (currentPhase === 'champ_select' && scoutTabActive) {
             // El asesor de picks se actualiza en cada ciclo (~3 s); el resto del scouting cada 2
@@ -68,6 +82,18 @@ function checkLoLStatus() {
 
 // 4. Refrescar Scouting de Partida (Champ Select o Pantalla de Carga / In-Game)
 let lobbyRequestId = 0;
+let lobbyContext = '';
+
+function showArchivedAnalysis(data) {
+    // El snapshot ya incluye las tres tarjetas. Ninguna consulta de IA ni al cliente.
+    const frozen = view => view && ({...view, frozen:true, ai_pending:false, ai_error:null,
+        earlier_analysis: Boolean(view.earlier_analysis || (!view.ai && view.ai_previous)),
+        ai:view.ai || view.ai_previous, ai_previous:null});
+    gamePlanState.lastData = data.game_plan || {status:'waiting', message:'Esta partida se guardó sin un plan de IA.'};
+    renderGamePlanCard();
+    renderPickAdvice(frozen(data.draft?.picks));
+    renderDraftVerdict(frozen(data.draft?.verdict));
+}
 
 function refreshLobby(force = false) {
     const alertBox = document.getElementById('scoutPhaseAlert');
@@ -86,6 +112,22 @@ function refreshLobby(force = false) {
     const reqId = ++lobbyRequestId;
     window.pywebview.api.get_lobby_scout(force).then(data => {
         if (reqId !== lobbyRequestId) return;
+        document.getElementById('scoutPhaseTitle').textContent = ({
+            last_game: 'Análisis guardado', champ_select: 'Selección de campeones', in_game: 'Partida en vivo'
+        })[data?.status] || 'Partida';
+        gamePlanState.rift = !data?.game_mode || data.game_mode === 'CLASSIC';
+        const context = `${data?.status}|${data?.game_id || data?.game_key || ''}`;
+        if (context !== lobbyContext) {
+            lobbyContext = context;
+            hideGamePlan();
+            hidePickAdvice();
+            hideDraftVerdict();
+            hideLiveBuild();
+            gamePlanState.archived = data?.status === 'last_game';
+            gamePlanState.view = null;
+            gamePlanState.collapsed = false;
+            pickCollapseOverrideKey = verdictCollapseOverrideKey = null;
+        }
 
         if (!data || data.status === 'idle' || data.status === 'disconnected') {
             emptyState.style.display = 'block';
@@ -108,11 +150,12 @@ function refreshLobby(force = false) {
         activeContent.classList.toggle('phase-in-game', inGameLayout);
         activeContent.style.display = inGameLayout ? 'flex' : 'block';
 
-        // Estrategia de IA: el backend decide si ya hay datos suficientes y cachea por composición
-        loadGamePlan(false);
-        // En la carga, en partida y al terminar se siguen viendo los del draft de esta partida (guardados)
-        loadPickAdvice(false);
-        loadDraftVerdict(false);
+        if (gamePlanState.archived) showArchivedAnalysis(data);
+        else {
+            loadGamePlan(false);
+            loadPickAdvice(false);
+            loadDraftVerdict(false);
+        }
         // Build en vivo: al momento al abrir Scouting en partida (luego se refresca cada pocos segundos)
         if (data.status === 'in_game') loadLiveBuild();
         else hideLiveBuild();
@@ -155,10 +198,14 @@ function refreshLobby(force = false) {
                 `;
             }
 
+            // El cliente no dice en qué línea va cada rival (en la selección nunca; en partida, a veces): se deduce
+            const inferredNote = m.rival_inferred
+                ? `<span style="font-size: 11px; font-weight: 600; color: #94a3b8; margin-left: 6px;" title="${escapeHtml(RIVAL_INFERRED_HELP)}">· rival deducido por su campeón</span>`
+                : '';
             matchupBanner.style.display = 'block';
             matchupBanner.innerHTML = `
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-                    <span style="font-weight: 800; font-size: 14px; color: #fff;">🥊 ENFRENTAMIENTO DIRECTO EN LÍNEA:</span>
+                    <span style="font-weight: 800; font-size: 14px; color: #fff;">🥊 ENFRENTAMIENTO DIRECTO EN LÍNEA:${inferredNote}</span>
                     <span class="diff-badge ${diffClass}">${escapeHtml(m.difficulty || '')}</span>
                 </div>
                 <div style="display: flex; align-items: center; justify-content: space-between; font-size: 15px; font-weight: 700; margin-bottom: 12px;">
@@ -197,7 +244,7 @@ function refreshLobby(force = false) {
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
                     <div style="display: flex; align-items: center; gap: 8px;">
                         <img src="${enemyAvatar}" style="width: 28px; height: 28px; border-radius: 6px;" onerror="this.style.display='none'">
-                        <span style="font-weight: 800; font-size: 13px; color: #e2e8f0;">Rival eligió a <strong style="color: #f43f5e;">${escapeHtml(cs.enemy_champion)}</strong>. ¡Counters recomendados para ganar la línea!</span>
+                        <span style="font-weight: 800; font-size: 13px; color: #e2e8f0;" title="${escapeHtml(RIVAL_INFERRED_HELP)}">Tu rival de línea sería <strong style="color: #f43f5e;">${escapeHtml(cs.enemy_champion)}</strong> <span style="font-size: 11px; font-weight: 600; color: #94a3b8;">(deducido por su campeón)</span>. ¡Counters recomendados para ganar la línea!</span>
                     </div>
                     <span style="font-size: 11px; color: #818cf8; font-weight: 600;">Lolalytics Meta</span>
                 </div>
@@ -219,27 +266,58 @@ function refreshLobby(force = false) {
         }
 
         if (data.status === 'in_game') {
-            subtitle.innerText = `🟢 ${data.phase_name} • 10 jugadores en partida`;
+            const recovered = data.recovered || [];
+            const count = (data.allies || []).length + (data.enemies || []).length - recovered.length;
+            subtitle.innerText = `🟢 ${data.phase_name} • ${count} jugadores detectados${recovered.length ? ' · Del draft: ' + recovered.join(', ') : ''}`;
             alertBox.style.display = 'none';
             enemiesSection.style.display = 'block';
         } else if (data.status === 'last_game') {
             // La partida terminó (o el cliente está cerrado): se sigue mostrando la última vista
-            subtitle.innerText = `🕘 Última partida vista • guardada ${formatSavedAt(data.saved_at)}`;
+            const me = (data.allies || []).find(p => p.is_me);
+            const champ = me?.champion_name;
+            const vs = data.direct_matchup?.enemy_champion;
+            const role = data.game_mode === 'ARAM' ? 'ARAM' : roleName(me?.assigned_position);
+            subtitle.innerText = 'Sin partida activa · Se actualizará al entrar en otra selección o partida';
             enemiesSection.style.display = 'block';
             alertBox.style.display = 'block';
-            alertBox.innerHTML = `<div class="last-game-note"><span><strong>🕘 Partida terminada.</strong> Te dejamos el último análisis de esa partida. Se reemplaza solo en cuanto entres a otra selección de campeones o partida.</span><button class="gp-btn gp-btn-ghost" id="clearLastGameBtn">✕ Descartar</button></div>`;
+            alertBox.innerHTML = `<div class="last-game-note">
+                ${champ ? face(champ) : ''}
+                <div><strong>Última partida${champ ? ' · ' + escapeHtml(champ) + ' · ' + escapeHtml(role) : ''}
+                ${vs ? ' vs. ' + escapeHtml(vs) + (data.direct_matchup.rival_inferred ? ' (probable)' : '') : ''}</strong>
+                <small>Guardada ${escapeHtml(formatSavedAt(data.saved_at))} · Solo lectura · Sin consumo de IA</small></div>
+                ${data.game_plan && data.game_id ? '<button class="gp-btn" id="reviewGameBtn">Comparar resultado</button>' : ''}
+                <button class="gp-btn gp-btn-ghost" id="clearLastGameBtn">Descartar</button></div>
+                <div id="gameComparison" aria-live="polite"></div>`;
+            const review = document.getElementById('reviewGameBtn');
+            if (review) review.onclick = async () => {
+                const panel = document.getElementById('gameComparison');
+                if (panel.hasChildNodes()) {
+                    panel.replaceChildren();
+                    review.textContent = 'Comparar resultado';
+                    return;
+                }
+                review.disabled = true;
+                panel.textContent = 'Buscando el resultado local…';
+                try {
+                    const result = await window.pywebview.api.get_postgame_autopsy(false);
+                    if (reqId !== lobbyRequestId) return;
+                    if (result?.comparison && String(data.game_id) === String(result.game_id)) {
+                        panel.innerHTML = planComparisonHtml(result.comparison);
+                    } else {
+                        panel.textContent = 'Todavía no hay un resultado coincidente en el historial. Probá al volver al cliente.';
+                    }
+                } catch { panel.textContent = 'No se pudo leer el resultado en el cliente.'; }
+                finally { review.disabled = false; review.textContent = 'Cerrar comparación'; }
+            };
             const clearBtn = document.getElementById('clearLastGameBtn');
-            if (clearBtn) {
-                clearBtn.addEventListener('click', () => {
-                    window.pywebview.api.clear_last_game().then(() => {
-                        hideGamePlan();
-                        hidePickAdvice();
-                        hideDraftVerdict();
-                        hideLiveBuild();
-                        refreshLobby();
-                    }).catch(() => {});
-                });
-            }
+            clearBtn.addEventListener('click', async () => {
+                if (!window.confirm('¿Descartar el análisis guardado de la última partida?')) return;
+                if (reqId !== lobbyRequestId || !gamePlanState.archived) return;
+                try {
+                    await window.pywebview.api.clear_last_game();
+                    refreshLobby();
+                } catch { showToast('No se pudo descartar la partida.', 'error'); }
+            });
         } else if (data.status === 'champ_select') {
             subtitle.innerText = `🟡 ${data.phase_name}`;
             enemiesSection.style.display = (data.enemies && data.enemies.length > 0) ? 'block' : 'none';
@@ -252,6 +330,9 @@ function refreshLobby(force = false) {
         }
 
         const renderPlayerCard = (p) => {
+            if (p.from_draft) return `<div class="scout-card gp-recovered">${face(p.champion_name)}
+                <strong>${escapeHtml(p.champion_name)}</strong>
+                <small>Del draft · ${p.assigned_position ? escapeHtml(roleName(p.assigned_position)) + ' probable' : 'posición pendiente'}</small></div>`;
             const isMeClass = p.is_me ? 'is-me' : '';
             const rank = p.rank || { tier: 'UNRANKED', division: '', lp: 0, winrate: 0 };
             const hasRank = rank.tier && rank.tier !== 'UNRANKED' && rank.tier !== 'ANONIMO';
@@ -272,7 +353,7 @@ function refreshLobby(force = false) {
                 <div class="scout-card ${isMeClass}">
                     <div class="scout-header">
                         <span class="player-name">${escapeHtml(p.name)} ${p.is_me ? '(TU)' : ''}</span>
-                        <span class="player-role" ${p.position_inferred ? 'title="Posición deducida: el juego aún no la confirmó"' : ''}>${escapeHtml(p.assigned_position || 'FILL')}${p.position_inferred ? ' ?' : ''}</span>
+                        <span class="player-role" ${p.position_inferred ? 'title="Posición deducida: el juego aún no la confirmó"' : ''}>${escapeHtml(roleName(p.assigned_position))}${p.position_inferred ? ' ?' : ''}</span>
                     </div>
 
                     <div style="font-size: 13px; color: #cbd5e1; margin-top: 2px;">
@@ -329,26 +410,26 @@ function renderTeamBalance(tb, container) {
 
     container.innerHTML = `
         <div class="team-balance-card">
-            <!-- Header con Probabilidad de Victoria -->
+            <!-- Header con Índice orientativo -->
             <div class="tb-header">
                 <div class="tb-team-badge">
                     <span style="font-size: 24px;">🔵</span>
                     <div>
                         <div class="tb-team-name blue">Tu Equipo (Aliados)</div>
-                        <div class="tb-win-prob blue">${allyProb}% <span style="font-size: 13px; font-weight: 600; color: #94a3b8;">Prob. Victoria</span></div>
+                        <div class="tb-win-prob blue">${allyProb}/100 <span style="font-size: 13px; font-weight: 600; color: #94a3b8;">Índice de equipo</span></div>
                     </div>
                 </div>
 
-                <div class="tb-vs-badge">
+                <div class="tb-vs-badge" title="Índice basado en rango y partidas recientes. No expresa una probabilidad de victoria.">
                     <span>⚖️</span>
-                    <span>BALANCE DE PARTIDA</span>
+                    <span>Ventaja estimada</span>
                 </div>
 
                 <div class="tb-team-badge" style="text-align: right; flex-direction: row-reverse;">
                     <span style="font-size: 24px;">🔴</span>
                     <div>
                         <div class="tb-team-name red">Equipo Rival</div>
-                        <div class="tb-win-prob red">${enemyProb}% <span style="font-size: 13px; font-weight: 600; color: #94a3b8;">Prob. Victoria</span></div>
+                        <div class="tb-win-prob red">${enemyProb}/100 <span style="font-size: 13px; font-weight: 600; color: #94a3b8;">Índice de equipo</span></div>
                     </div>
                 </div>
             </div>

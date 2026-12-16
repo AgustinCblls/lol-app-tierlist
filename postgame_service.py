@@ -1,3 +1,4 @@
+from hashlib import sha256
 from typing import Dict, Any, Optional
 
 from lcu_connector import LCUConnector
@@ -44,7 +45,9 @@ class PostGameService:
         summary_game = games[0]
         game_id = summary_game.get("gameId")
 
-        if not force and game_id == self._last_analyzed_game_id and self._cached_autopsy is not None:
+        account_key = sha256(puuid.encode()).hexdigest()
+        if (not force and game_id and game_id == self._last_analyzed_game_id and self._cached_autopsy
+                and self._cached_autopsy.get("account_key") == account_key):
             return self._cached_autopsy
 
         fallback_pid = ((summary_game.get("participants") or [{}])[0]).get("participantId")
@@ -239,6 +242,10 @@ class PostGameService:
         result = {
             "status": "ready",
             "game_id": game_id,
+            "account_key": account_key,
+            "teammates": [{"champion": self.lcu.get_champion_name(p.get("championId")) or "",
+                           **{key: (p.get("stats") or {}).get(key, 0) for key in ("kills", "deaths", "assists")}}
+                          for p in team_members if p is not p_local and p.get("championId")],
             "win": win,
             "is_remake": is_remake,
             "lane": lane,

@@ -6,19 +6,19 @@ function renderRiotKeyStatus(status) {
 
     btn.classList.remove('rk-ok', 'rk-bad');
     if (!status || !status.configured) {
-        btn.innerText = '🔑 Riot API';
-        text.innerText = 'Sin key: los jugadores se leen solo del cliente local (más lento y a veces incompleto).';
+        btn.innerText = 'Riot API';
+        text.innerText = 'Sin clave: los jugadores se leen solo del cliente local (más lento y a veces incompleto).';
     } else if (status.valid === true) {
         btn.classList.add('rk-ok');
-        btn.innerText = '🔑 Riot API ✓';
-        text.innerText = `Key válida${status.platform ? ` (${status.platform.toUpperCase()})` : ''}. En la pantalla de carga los 10 jugadores salen de la Riot API.`;
+        btn.innerText = 'Riot API ✓';
+        text.innerText = `Clave válida${status.platform ? ` (${status.platform.toUpperCase()})` : ''}. En la pantalla de carga los 10 jugadores salen de la Riot API.`;
     } else if (status.valid === false) {
         btn.classList.add('rk-bad');
-        btn.innerText = '🔑 Riot API ✗';
-        text.innerText = 'La key fue rechazada: es inválida o caducó (las de desarrollo duran 24 h). Pega una nueva.';
+        btn.innerText = 'Riot API ✗';
+        text.innerText = 'La clave fue rechazada: es inválida o caducó (las de desarrollo duran 24 h). Pega una nueva.';
     } else {
-        btn.innerText = '🔑 Riot API';
-        text.innerText = `Key guardada${status.platform ? ` (${status.platform.toUpperCase()})` : ''}, pero no se pudo comprobar ahora mismo (¿sin conexión?).`;
+        btn.innerText = 'Riot API';
+        text.innerText = `Clave guardada${status.platform ? ` (${status.platform.toUpperCase()})` : ''}, pero no se pudo comprobar ahora mismo (¿sin conexión?).`;
     }
     if (status && status.message) text.innerText = status.message;
 }
@@ -70,7 +70,7 @@ function initRiotKey() {
 
 function loadRiotKeyStatus() {
     if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.get_riot_api_status) return;
-    // Al abrir la app se comprueba la key de verdad (una petición barata), no solo que esté guardada
+    // Al abrir la app se comprueba la clave de verdad (una petición barata), no solo que esté guardada
     window.pywebview.api.get_riot_api_status(true).then(renderRiotKeyStatus).catch(() => {});
 }
 
@@ -90,16 +90,16 @@ function renderAiKeyStatus(status) {
     const provider = (status && status.provider) || 'IA';
     btn.classList.remove('rk-ok', 'rk-bad');
     if (!status || !status.configured) {
-        btn.innerText = '🧠 IA';
-        text.innerText = 'Sin key: la IA no recomienda picks ni escribe la estrategia. Pega una key de Claude o de Gemini.';
+        btn.innerText = 'IA';
+        text.innerText = 'Sin clave: la IA no recomienda picks ni escribe la estrategia. Pega una clave de Claude o de Gemini.';
     } else if (status.valid === false) {
         btn.classList.add('rk-bad');
-        btn.innerText = `🧠 ${provider} ✗`;
-        text.innerText = status.message || `La key de ${provider} fue rechazada. Pega una nueva.`;
+        btn.innerText = `${provider} ✗`;
+        text.innerText = status.message || `La clave de ${provider} fue rechazada. Pega una nueva.`;
     } else {
         if (status.valid) btn.classList.add('rk-ok');
-        btn.innerText = `🧠 ${provider}${status.valid ? ' ✓' : ''}`;
-        text.innerText = status.message || `Usando ${status.model_name || status.model || provider}${status.valid ? ': la key funciona' : ''}.`;
+        btn.innerText = `${provider}${status.valid ? ' ✓' : ''}`;
+        text.innerText = status.message || `Usando ${status.model_name || status.model || provider}${status.valid ? ': la clave funciona' : ''}.`;
     }
     renderAiKeys(status);
     renderAiModels(status);
@@ -110,11 +110,11 @@ function renderAiKeys(status) {
     const el = document.getElementById('aiKeysText');
     if (!el) return;
     const keys = (status && status.keys) || {};
-    const mark = saved => (saved ? '✓ guardada' : '— sin key');
-    el.innerText = `Key de Claude: ${mark(keys.claude)} · Key de Gemini: ${mark(keys.gemini)}`;
+    const mark = saved => (saved ? '✓ guardada' : '— sin clave');
+    el.innerText = `Clave de Claude: ${mark(keys.claude)} · Clave de Gemini: ${mark(keys.gemini)}`;
 }
 
-// Lista de modelos agrupada por proveedor; los de un proveedor sin key no se pueden elegir
+// Lista de modelos agrupada por proveedor; los de un proveedor sin clave no se pueden elegir
 function renderAiModels(status) {
     const select = document.getElementById('aiModelSelect');
     if (!select) return;
@@ -126,7 +126,7 @@ function renderAiModels(status) {
         models.filter(m => m.provider === provider).forEach(m => {
             const option = document.createElement('option');
             option.value = m.id;
-            option.textContent = `${m.name} — ${m.note}${m.available ? '' : ' (falta la key)'}`;
+            option.textContent = `${m.name} — ${m.note}${m.available ? '' : ' (falta la clave)'}`;
             option.disabled = !m.available;
             option.selected = !!m.selected;
             group.appendChild(option);
@@ -207,7 +207,7 @@ function initAiKey() {
     const handleSaveAiKey = () => {
         if (!window.pywebview || !window.pywebview.api) return;
         saveBtn.disabled = true;
-        document.getElementById('aiKeyStatusText').innerText = 'Comprobando la key...';
+        document.getElementById('aiKeyStatusText').innerText = 'Comprobando la clave...';
         window.pywebview.api.set_ai_api_key(input.value).then(result => {
             if (!result || result.ok === false || result === false) {
                 saveBtn.disabled = false;
@@ -219,7 +219,7 @@ function initAiKey() {
             return window.pywebview.api.get_ai_status(true).then(status => {
                 saveBtn.disabled = false;
                 renderAiKeyStatus(status);
-                // Si ya hay partida, generar la estrategia con la key nueva
+                // Si ya hay partida, generar la estrategia con la clave nueva
                 const active = document.getElementById('scoutActiveContent');
                 if (active && active.style.display && active.style.display !== 'none') loadGamePlan(false);
             });

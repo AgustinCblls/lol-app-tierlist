@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="242" viewBox="0 0 840 242">
+<defs>
+ <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#103048"/><stop offset=".63" stop-color="#26777e"/><stop offset="1" stop-color="#93d7b2"/></linearGradient>
+ <linearGradient id="snow" x2=".6" y2="1"><stop stop-color="#b5f5d9"/><stop offset="1" stop-color="#41868c"/></linearGradient>
+ <radialGradient id="aura"><stop stop-color="#94ffe3" stop-opacity=".68"/><stop offset="1" stop-color="#5ac2ac" stop-opacity="0"/></radialGradient>
+ <path id="tree" d="M0 0l-4 14 2-1-6 12 4-2-7 13 8-3v5h6v-5l8 3-7-13 4 2-6-12 2 1Z"/>
+ <g id="pines"><use href="#tree" transform="translate(0 12) scale(.8)"/><use href="#tree" x="10" y="5"/><use href="#tree" transform="translate(23 -6) scale(1.3)"/><use href="#tree" x="37" y="7"/><use href="#tree" x="47" y="2"/></g>
+ <path id="spark" d="M0-4 1-1 4 0 1 1 0 4-1 1-4 0-1-1Z" fill="#bcffec"/>
+</defs>
+<path fill="url(#sky)" d="M0 0h840v242H0z"/>
+<circle cx="618" cy="103" r="176" fill="url(#aura)"/>
+<g fill="none" stroke="#97dfc5" stroke-width=".7" opacity=".48"><circle cx="618" cy="103" r="84"/><circle cx="618" cy="103" r="97"/><path d="M498 103h240M618 0v120M548 33l140 140m0-140L548 173"/></g>
+<circle cx="618" cy="103" r="57" fill="#b3ead2"/><path fill="#dcffdb" d="M561 103a57 57 0 0 1 114 0Z"/>
+<use href="#spark" x="703" y="40"/><use href="#spark" x="484" y="61"/><use href="#spark" x="594" y="22"/><use href="#spark" x="753" y="25"/><use href="#spark" x="414" y="32"/>
+<g fill="#e2ffeb"><circle cx="512" cy="26" r="1.4"/><circle cx="456" cy="48" r="1"/><circle cx="701" cy="15" r="1"/><circle cx="725" cy="40" r="1.4"/><circle cx="377" cy="77" r="1.4"/><circle cx="658" cy="27" r="1"/></g>
+<path fill="#79b9a9" d="m327 152 97-84 51 47 44-32 50 30 35-23 35 31 44-38 24 23 46-52 87 61v127H315z"/>
+<path fill="#43858b" d="m258 178 121-88 47 39 68-65 38 55 29 13 22 26 42-38 27 9 58-59 42 31 40-33 48 16v158H225z"/>
+<path fill="#205168" d="m310 174 61-59 21 19 55-39 29 40 25-10 51 39 70 10 63-66 16 1 53-58 35 29 51-56v218H310z"/>
+<path fill="url(#snow)" d="m637 160 48-52 16 1 53-58-14 40-8-4-26 34-14-3-31 32 16-27zm-200-40 57-56-12 31-9-2-14 18 5-15zM748 129l92-105-35 58-19 8-7 19 2-14z"/>
+<path fill="#16374c" d="M160 125l160-66 90 78 34-17 69 54 57 19 80 9 92-68 18 2 80-51v157H0z"/>
+<path fill="#376c72" d="M478 171l36 1 66 9 23-4 22 4 51-6-67 28 34 13-88 26H444l112-47z"/>
+<path fill="#75baa5" d="m510 181 82 5 54-4-70 12 48 13-101 35h-66l126-33-37-14 31-6z"/>
+<g fill="#112d3d"><use href="#pines" x="427" y="138"/><use href="#pines" x="469" y="155"/><use href="#pines" x="680" y="147"/><use href="#pines" x="723" y="129"/><use href="#pines" x="779" y="100"/>
+<path d="m360 152 100 15 84 40-124 35H260zm218 90 74-53 77-36 111-35v124z"/></g>
+<g fill="#0a1e30"><use href="#pines" transform="translate(356 126) scale(2.3)"/><use href="#pines" transform="translate(402 168) scale(1.6)"/><use href="#pines" transform="translate(655 187) scale(1.5)"/><use href="#pines" transform="translate(735 135) scale(2.5)"/><use href="#tree" transform="translate(810 58) scale(5)"/>
+<path d="m310 164 131 39 60 39H240zm296 78 98-40 110-54 26 9v85z"/></g>
+</svg>

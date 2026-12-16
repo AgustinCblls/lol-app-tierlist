@@ -73,9 +73,14 @@ def parse_game(data: Any) -> Optional[Dict[str, Any]]:
         scores = p.get("scores") or {}
         return {"champion": dd.champion_name(champion_id) or p.get("championName", ""), "champion_id": champion_id,
                 "items": items, "kills": int(scores.get("kills") or 0), "deaths": int(scores.get("deaths") or 0),
-                "assists": int(scores.get("assists") or 0)}
+                "assists": int(scores.get("assists") or 0), "level": int(p.get("level") or 0),
+                "dead": bool(p.get("isDead"))}
 
-    return {"gold": int(active.get("currentGold") or 0), "me": player(me),
+    ult = (active.get("abilities") or {}).get("R") or {}
+    return {"gold": int(active.get("currentGold") or 0),
+            "me": {**player(me), "ultimate_rank": ult.get("abilityLevel"),
+                   "ultimate_cd": float(ult.get("cooldownRemaining") or 0)},
+            "allies": [player(p) for p in players if p is not me and p.get("team") == me.get("team")],
             "enemies": [player(p) for p in players if p.get("team") != me.get("team")],
             "game_time": int((data.get("gameData") or {}).get("gameTime") or 0)}
 
@@ -224,7 +229,7 @@ def _damage_kind(player: Dict[str, Any]) -> Optional[str]:
 
 
 def live_alerts(game: Dict[str, Any], candidates: List[int],
-                my_damage: Optional[str] = None) -> List[Dict[str, Any]]:
+                my_damage: Optional[str] = None, mode: str = "") -> List[Dict[str, Any]]:
     """
     Avisos para adelantar un situacional. candidates: objetos que encajan con tu campeón (los situacionales de la
     IA y los habituales de Lolalytics), por orden de preferencia; para cada aviso se sugiere el primero que sirve
@@ -233,7 +238,8 @@ def live_alerts(game: Dict[str, Any], candidates: List[int],
     dd = get_ddragon()
     mine = game["me"]["items"]
     owned = set(mine)
-    pool = [c for c in dict.fromkeys(candidates) if c not in owned]
+    pool = [c for c in dict.fromkeys(candidates) if c not in owned and dd.item_available(c, mode)
+            and not dd.item_from_quest(c) and not (dd.item_is_boots(c) and any(dd.item_is_boots(i) for i in owned))]
     used: set = set()
     alerts: List[Dict[str, Any]] = []
 
@@ -274,7 +280,7 @@ def live_alerts(game: Dict[str, Any], candidates: List[int],
         vamps = [e["champion"] for e in enemies for i in e["items"] if is_sustain_item(i)]
         if len(vamps) >= LIFESTEAL_ITEMS or (healers and game.get("game_time", 0) >= HEALER_MIN_TIME):
             who = ", ".join(dict.fromkeys(healers + vamps))
-            item = suggest(dd.item_antiheal) or _cheap_antiheal(my_damage, owned)
+            item = suggest(dd.item_antiheal) or _cheap_antiheal(my_damage, owned, mode)
             if item:
                 used.add(item)
             alerts.append({"kind": "antiheal", "text": f"Mucha curación rival ({who}): compra anticuración.",
@@ -291,14 +297,14 @@ def live_alerts(game: Dict[str, Any], candidates: List[int],
                     and not any(a["kind"] == "fed" and a["item"] and DEFENSE_TAG[kind] in dd.item_tags(a["item"])
                                 for a in alerts):
                 label = "mágico" if kind == "ap" else "físico"
-                alerts.append({"kind": kind, "text": f"El {round(share * 100)}% del daño rival es {label}: "
+                alerts.append({"kind": kind, "text": f"El {round(share * 100)}% del oro ofensivo identificado es de perfil {label}: "
                                                      f"ponte {DEFENSE_TEXT[kind]}.",
                                "item": suggest(lambda c, tag=DEFENSE_TAG[kind]: tag in dd.item_tags(c))})
     return alerts[:MAX_ALERTS]
 
 
-def _cheap_antiheal(my_damage: Optional[str], owned: set) -> Optional[int]:
+def _cheap_antiheal(my_damage: Optional[str], owned: set, mode: str = "") -> Optional[int]:
     """La anticuración más barata que encaja con tu tipo de daño (por ejemplo, Oblivion Orb para un mago)."""
     tag = {"ap": "SpellDamage", "ad": "Damage"}.get(my_damage or "", "Armor")
-    options = [i for i in get_ddragon().antiheal_items() if tag in i["tags"] and i["id"] not in owned]
+    options = [i for i in get_ddragon().antiheal_items(mode) if tag in i["tags"] and i["id"] not in owned]
     return min(options, key=lambda i: i["gold"] or 0)["id"] if options else None

@@ -106,12 +106,12 @@ def test_second_antiheal_only_as_replacement_of_the_first():
     assert names(items["situational"]) == ["Chempunk Chainsword"] and items["situational"][0]["replaces"] == "Thornmail"
 
 
-def test_second_antiheal_in_the_build_gets_a_warning():
+def test_second_antiheal_in_the_build_is_removed():
     raw = {"starting": [], "skills": {"order": "QWE", "reason": ""}, "situational": [],
            "build_order": [{"name": "Thornmail", "reason": "a"}, {"name": "Chempunk Chainsword", "reason": "b"}]}
     items = GamePlanService.resolve_items(raw, None, None, {"champion": "Sion", "role": "top", "damage": "tank"})
     assert "warning" not in items["core"][0]
-    assert items["core"][1]["warning"] == "La anticuración no se acumula: ya la da Thornmail"
+    assert names(items["core"]) == ["Thornmail"]
 
 
 def test_full_build_is_trimmed_to_six_slots_and_one_support_item():
@@ -195,8 +195,8 @@ def test_prompt_has_the_champion_pool_and_a_catalog_that_fits(monkeypatch, fake_
     assert "Thornmail [armadura, anticuración]" in catalog and "Morellonomicon [anticuración]" in catalog
     for wrong in ("Mortal Reminder", "Infinity Edge", "Blade of The Ruined King", "Berserker's Greaves"):
         assert wrong not in catalog
-    # Los objetos de support son para supports, salvo que estén en la lista de objetos que construye
-    assert "Solstice Sleigh" in catalog and "Celestial Opposition" in catalog
+    # El rol tiene prioridad incluso si la lista de Lolalytics mezcla objetos de soporte.
+    assert "Solstice Sleigh" not in catalog and "Celestial Opposition" not in catalog
 
 
 def test_inject_includes_alternatives_and_other_options(tmp_path):
@@ -218,7 +218,7 @@ def test_inject_includes_alternatives_and_other_options(tmp_path):
                                inject_custom_item_set=lambda *args: calls.append(args) or True)
     assert api.inject_ai_item_set()["ok"] is True
     blocks = {b["type"]: [i["id"] for i in b["items"]] for b in calls[0][4]}
-    assert blocks["Orden de compra (IA)"] == ["3876", "3047", "3190", "3075", "2524", "3109"]
+    assert blocks["Orden de compra (IA)"] == ["3047", "3190", "3075", "2524", "3109"]
     assert blocks["Situacionales vs Soraka"] == ["3065", "2502"]   # el de la IA y uno habitual para llegar a 2
     assert blocks["Otras opciones habituales (Lolalytics)"] == ["6653"]
 
@@ -281,3 +281,57 @@ def test_exclusive_item_groups_and_cassiopeia_no_boots(fake_ddragon):
         cass_base, None, cass,
     )
     assert cass_items["boots"] is None and names(cass_items["core"]) == ["Liandry's Torment"]
+
+
+def test_quest_upgrade_is_not_an_extra_purchase_or_replaced_with_regular_item():
+    raw = {"build_order": [{"name": "Solstice Sleigh"}],
+           "situational": [{"name": "Spirit Visage", "replaces": "Solstice Sleigh"}]}
+    items = GamePlanService.resolve_items(raw, me=MAOKAI)
+    assert items["core"][0]["quest"]
+    assert "replaces" not in items["situational"][0]
+    legacy = {"core": [{"id": 3876, "name": "Solstice Sleigh"}]}
+    assert GamePlanService.display_items(legacy)["core"][0]["quest"]
+    assert "quest" not in legacy["core"][0]
+
+
+def test_smart_support_start_and_real_item_stats(items):
+    from build_advice import starting_for_role
+    items._data["items"][3865] = dict(name="World Atlas", gold=400, tags=["GoldPer", "Lane"],
+                                      sr=True, starter=True, purchasable=True, complete=False)
+    items._data["items"][1101] = dict(name="Scorchclaw Pup", gold=450, tags=["Jungle"], sr=True, starter=True,
+                                      purchasable=True, complete=False)
+    items._data["items"][2003]["tags"] = ["Consumable", "Lane", "Jungle"]
+    raw = dict(starting=["Scorchclaw Pup"], build_order=["Health Potion", "Scorchclaw Pup",
+               {"name": "Locket of the Iron Solari", "reason": "Aporta poder de habilidad."}])
+    out = GamePlanService.resolve_items(raw, MAOKAI_BASE, MIXED_ENEMIES, MAOKAI)
+    assert [(i["id"], i["count"]) for i in out["starting"]] == [(3865, 1), (2003, 2)]
+    assert out["core"][0]["quest"]
+    assert not {1101, 2003}.intersection(i["id"] for i in out["core"])
+    locket = next(i for i in out["core"] if i["id"] == 3190)
+    assert locket["corrected"] and not locket.get("reason") and "escudo" in locket["timing"]
+    assert "armadura" in locket["stats"] and set(locket["targets"]) == {"Ezreal", "Viego", "Gragas", "Soraka"}
+    jungle = {"role": "jungle"}
+    assert starting_for_role([dict(id=1101, count=1), dict(id=2003, count=1)], items, jungle, "CLASSIC")
+    assert not starting_for_role([dict(id=2003, count=1)], items, jungle, "CLASSIC")
+
+
+def test_inventory_recognizes_purchased_alternative_and_blocks_duplicate_antiheal():
+    order = [3876, 3190, 3075]
+    items = {"situational": [{"id": 3109, "name": "Knight's Vow", "replaces": "Locket of the Iron Solari"}]}
+    me = {"items": [3109, 3165], "champion": "Maokai"}
+    updated, options, changes = GamePlanService.adapt_inventory(order, [3109, 3075, 3065], items, me,
+                                                              {"assigned_position": "utility"}, "CLASSIC")
+    assert updated == [3876, 3109] and len(changes) == 2 and changes[-1]["skip"]
+    assert 3065 in options and 3075 not in options and 3109 not in options
+    assert order == [3876, 3190, 3075]
+
+
+def test_last_support_upgrade_keeps_its_slot_and_stormsurge_is_not_a_quest(items):
+    items._data["items"][4646] = dict(name="Stormsurge", tags=["SpellDamage", "GoldPer"],
+                                      sr=True, purchasable=True, complete=True)
+    assert GamePlanService.item_fits(4646, {"damage": "ap"}, game_mode="ARAM")
+    order = ["Plated Steelcaps", "Locket of the Iron Solari", "Spirit Visage", "Thornmail",
+             "Knight's Vow", "Unending Despair", "Solstice Sleigh"]
+    build = GamePlanService.resolve_items({"build_order": order}, me=MAOKAI)
+    assert len(build["core"]) == 5 and build["boots"]
+    assert any(i.get("quest") for i in build["core"])

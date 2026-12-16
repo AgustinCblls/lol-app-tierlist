@@ -192,6 +192,8 @@ class LolalyticsClient:
                                path=os.path.join(user_data_dir("cache"), "lolalytics.json"),
                                save_delay=5.0)
         # Páginas de counters de parches anteriores (compactas y de larga duración, en su propio archivo)
+        self._backup = TTLCache(ttl_seconds=7 * 86400, max_entries=150,
+                                path=os.path.join(user_data_dir("cache"), "last_good.json"), save_delay=5.0)
         self._history = TTLCache(ttl_seconds=HISTORY_TTL_SECONDS, max_entries=800,
                                  path=os.path.join(user_data_dir("cache"), "lolalytics_patches.json"),
                                  save_delay=5.0)
@@ -210,6 +212,7 @@ class LolalyticsClient:
         """Persiste en disco las cachés diferidas pendientes."""
         self._cache.flush()
         self._history.flush()
+        self._backup.flush()
 
     def _cached(self, key: str, loader):
         """
@@ -235,7 +238,17 @@ class LolalyticsClient:
 
         if owner:
             try:
-                value = loader()
+                try:
+                    value = loader()
+                except (LolalyticsUnavailable, requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+                    previous = self._backup.get(key)
+                    if not previous:
+                        raise
+                    value = {**previous["data"], "stale_at": previous["at"]}
+                    self._cache.set(key, value, ttl=60)
+                    return value
+                if isinstance(value, dict) and (value.get("champions") or value.get("most_popular")):
+                    self._backup.set(key, {"data": value, "at": time.time()})
                 self._cache.set(key, value)
                 return value
             finally:
@@ -468,16 +481,28 @@ class LolalyticsClient:
         return self._cached(f"build2:{slug}:{norm_lane or 'default'}:{tier}",
                             lambda: self._fetch_champion_build(champion_name, slug, norm_lane, tier))
 
-    def _fetch_champion_build(self, champion_name: str, slug: str, norm_lane: Optional[str], tier: str) -> Dict[str, Any]:
+    def get_aram_build(self, champion_name: str) -> Dict[str, Any]:
+        """
+        La build del campeón en ARAM (página /aram/build/ de Lolalytics, con la misma estructura que la de la
+        Grieta): inicio para los 1400 de oro, objetos, runas y habilidades de ARAM. Sin ella, en ARAM se usaría
+        la build de la línea principal del campeón en la Grieta (la de support, por ejemplo, con World Atlas).
+        """
+        slug = self._slugify_champion(champion_name)
+        return self._cached(f"build3:{slug}:aram",
+                            lambda: self._fetch_champion_build(champion_name, slug, None, "emerald_plus", aram=True))
 
-        url = f"{self.BASE_URL}/{slug}/build/"
+    def _fetch_champion_build(self, champion_name: str, slug: str, norm_lane: Optional[str], tier: str,
+                              aram: bool = False) -> Dict[str, Any]:
+
+        url = f"{self.BASE_URL}/{slug}/aram/build/" if aram else f"{self.BASE_URL}/{slug}/build/"
         params = {}
         if norm_lane:
             params["lane"] = norm_lane
         if tier != "emerald_plus":
             params["tier"] = tier
 
-        log.info(f"Obteniendo build de {champion_name} ({slug}) [Rol: {norm_lane or 'Default'}] en Lolalytics...")
+        log.info(f"Obteniendo build de {champion_name} ({slug}) "
+                 f"[{'ARAM' if aram else 'Rol: ' + (norm_lane or 'Default')}] en Lolalytics...")
         response = self.session.get(url, params=params, timeout=15)
         response.raise_for_status()
 
@@ -603,7 +628,7 @@ class LolalyticsClient:
                     "shards": mods_formatted,
                     # Payload listo para inyectar en LCU /lol-perks/v1/pages
                     "lcu_payload": {
-                        "name": f"Lolalytics - {champion_name}",
+                        "name": f"Lolalytics - {champion_name}" + (" (ARAM)" if aram else ""),
                         "primaryStyleId": pri_style_id,
                         "subStyleId": sec_style_id,
                         "selectedPerkIds": selected_perks,
@@ -627,15 +652,16 @@ class LolalyticsClient:
             "champion": champion_name,
             "slug": slug,
             "lane": norm_lane,
+            "aram": aram,
             "most_popular": popular,
             "highest_winrate": highest_wr,
-            "item_pool": self._item_table(resolve(page.get("popularItem")), item_names),
-            "boots_pool": self._item_table(resolve(page.get("boots")), item_names),
+            "item_pool": self._item_table(resolve(page.get("popularItem")), item_names, "ARAM" if aram else ""),
+            "boots_pool": self._item_table(resolve(page.get("boots")), item_names, "ARAM" if aram else ""),
         }
         return result
 
     @staticmethod
-    def _item_table(rows: Any, item_names: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def _item_table(rows: Any, item_names: Dict[str, Any], mode: str = "") -> List[Dict[str, Any]]:
         """
         Filas de Lolalytics [id, winrate, % de partidas, partidas, ...] como objetos de Data Dragon que existen en
         el parche, ordenados por popularidad. Las filas mal formadas o de objetos que no existen se ignoran.
@@ -650,7 +676,7 @@ class LolalyticsClient:
             except (TypeError, ValueError):
                 continue
             name = dd.item_name(item_id) or item_names.get(str(item_id))
-            if not name or not dd.item_available(item_id):
+            if not name or not dd.item_available(item_id, mode):
                 continue
             out.append({"id": item_id, "name": name, "wr": round(wr, 1), "pick": round(pick, 1), "games": games})
         return sorted(out, key=lambda i: i["pick"], reverse=True)

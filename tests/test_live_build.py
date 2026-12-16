@@ -117,7 +117,7 @@ def test_healing_alert_timing_lifesteal_and_already_bought():
 def test_damage_share_alert():
     ap_team = game_data(zed=(1, 1, 0), time=300, zed_items=(("Rabadon's Deathcap", 1),), others=(("Ardent Censer", 1),))
     alert = live_alerts(parse_game(ap_team), CANDIDATES, "ap")[0]
-    assert alert["kind"] == "ap" and alert["text"] == "El 100% del daño rival es mágico: ponte resistencia mágica."
+    assert alert["kind"] == "ap" and alert["text"] == "El 100% del oro ofensivo identificado es de perfil mágico: ponte resistencia mágica."
     assert alert["item"] == ID["Locket of the Iron Solari"]
     covered = game_data(zed=(1, 1, 0), time=300, zed_items=(("Rabadon's Deathcap", 1),),
                         others=(("Ardent Censer", 1),), mine=(("Locket of the Iron Solari", 1),))

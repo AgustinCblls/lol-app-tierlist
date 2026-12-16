@@ -2,6 +2,7 @@ import os
 import logging
 import threading
 import urllib.parse
+from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -14,6 +15,7 @@ from ddragon import get_ddragon
 from lcu_connector import LCUConnector
 from lolalytics import LolalyticsClient, slugify_champion
 from matchup_patches import flip
+from pick_advisor import find_lane_opponent
 from positions import SMITE_SPELL_ID, infer_team_positions
 from player_profile import (empty_profile, parse_lcu_match_history, parse_lcu_rank, parse_riot_match,
                             parse_riot_rank, summarize_recent_games)
@@ -30,6 +32,35 @@ IN_GAME_PHASES = ("InProgress", "GameStart", "Reconnect")
 # 10 jugadores x (1 rango + 1 lista + 5 partidas) = 70 peticiones, dentro del límite de 100 cada 2 min
 RIOT_MATCHES_PER_PLAYER = 5
 SCOUT_WORKERS = 5
+
+HOWLING_ABYSS_MAP_ID = 12   # Abismo de los Lamentos: ARAM, ARAM: Mayhem y demás modos de un solo carril
+MAYHEM_QUEUE_ID = 2400      # ARAM: Mayhem (con aumentos)
+# Colas de ARAM: clásica, cooperativa, Puente del Carnicero, Clash y Mayhem
+ARAM_QUEUE_IDS = {65, 67, 100, 450, 720, MAYHEM_QUEUE_ID}
+
+
+def _as_int(value: Any) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def normalize_game_mode(mode: Any = "", map_id: Any = None, queue_id: Any = None) -> str:
+    """
+    Modo de juego para la app: 'ARAM' en cualquier partida del Abismo de los Lamentos o de una cola de ARAM
+    (ARAM: Mayhem y otras variantes el juego las informa con otro nombre de modo, y sin esto se tratarían
+    como la Grieta: carriles deducidos y builds de support o de jungla). Si no, el modo que informa el juego
+    en mayúsculas ('CLASSIC', 'CHERRY'...).
+    """
+    if _as_int(map_id) == HOWLING_ABYSS_MAP_ID or _as_int(queue_id) in ARAM_QUEUE_IDS:
+        return "ARAM"
+    return str(mode or "").upper()
+
+
+def game_variant(queue_id: Any) -> str:
+    """'MAYHEM' en ARAM: Mayhem (se eligen aumentos durante la partida); '' en el resto."""
+    return "MAYHEM" if _as_int(queue_id) == MAYHEM_QUEUE_ID else ""
 
 
 def spell_names(player: Dict[str, Any], dd: Any) -> List[str]:
@@ -201,7 +232,8 @@ class ScoutService:
         cache_key = f"{puuid_source or 'any'}:{puuid}"
         cached = self._profile_cache.get(cache_key)
         if cached is not None:
-            return {**cached, "assigned_position": assigned_position or cached.get("assigned_position", ""),
+            # Nunca heredar assigned_position de una partida anterior (p. ej. Support -> ARAM)
+            return {**cached, "assigned_position": assigned_position,
                     "name": summoner_name or cached["name"]}
 
         # Determinar el PUUID válido para cada API sin enviar un PUUID de Riot al LCU (ni viceversa)
@@ -353,6 +385,32 @@ class ScoutService:
         log.info("Live Client Data detectó %d jugadores (mi equipo: %s)", len(entries), my_team)
         return entries
 
+    @staticmethod
+    def _mode_from_gameflow(gameflow: Optional[Dict[str, Any]]) -> str:
+        """Extrae el modo de juego ('ARAM', 'CLASSIC', 'CHERRY'...) de /lol-gameflow/v1/session."""
+        gdata = (gameflow or {}).get("gameData") or {}
+        queue, game_map = gdata.get("queue") or {}, gdata.get("map") or {}
+        return normalize_game_mode(queue.get("gameMode") or game_map.get("gameMode"),
+                                   game_map.get("id") or queue.get("mapId"), queue.get("id"))
+
+    @staticmethod
+    def _variant_from_gameflow(gameflow: Optional[Dict[str, Any]]) -> str:
+        """'MAYHEM' si la cola de /lol-gameflow/v1/session es ARAM: Mayhem."""
+        gdata = (gameflow or {}).get("gameData") or {}
+        return game_variant((gdata.get("queue") or {}).get("id"))
+
+    def _live_game_mode(self) -> str:
+        """Lee el modo (y el mapa) desde Live Client Data (/liveclientdata/gamestats) si está disponible."""
+        try:
+            res = self._live_session.get(f"{LIVE_CLIENT_URL}/gamestats", timeout=0.5)
+            if res.status_code == 200:
+                data = res.json()
+                if isinstance(data, dict):
+                    return normalize_game_mode(data.get("gameMode"), data.get("mapNumber"))
+        except (requests.RequestException, ValueError):
+            pass
+        return ""
+
     def _roster_from_gameflow(self, my_puuid: Optional[str]) -> Tuple[List[Dict[str, Any]], Optional[int]]:
         """CAPA 2: LCU /lol-gameflow/v1/session (teamOne/teamTwo o playerChampionSelections)."""
         gameflow = self.lcu.request("GET", "/lol-gameflow/v1/session")
@@ -360,11 +418,8 @@ class ScoutService:
             return [], None
         game_data = gameflow.get("gameData", {})
         game_id = game_data.get("gameId")
-        self._last_game_mode = str(
-            (game_data.get("queue") or {}).get("gameMode")
-            or (game_data.get("map") or {}).get("gameMode")
-            or ""
-        ).upper()
+        self._last_game_mode = self._mode_from_gameflow(gameflow)
+        self._last_game_variant = self._variant_from_gameflow(gameflow)
         team_one, team_two = game_data.get("teamOne", []), game_data.get("teamTwo", [])
 
         entries = []
@@ -418,7 +473,8 @@ class ScoutService:
         spec = self.riot_api.get_active_game_by_puuid(my_puuid)
         if not spec or "participants" not in spec:
             return [], None
-        self._last_game_mode = str(spec.get("gameMode") or "").upper()
+        self._last_game_mode = normalize_game_mode(spec.get("gameMode"), spec.get("mapId"), spec.get("gameQueueConfigId"))
+        self._last_game_variant = game_variant(spec.get("gameQueueConfigId"))
         parts = spec["participants"]
         me = next((p for p in parts if p.get("puuid") == my_puuid), None)
         my_team_id = me.get("teamId", 100) if me else 100
@@ -474,6 +530,7 @@ class ScoutService:
         """
         lcu_puuid = me_info.get("puuid") if me_info else None
         self._last_game_mode = ""
+        self._last_game_variant = ""
         entries, game_id = [], None
         if self._riot_ok():
             entries, game_id = self._roster_from_spectator(self._riot_my_puuid(me_info))
@@ -485,26 +542,30 @@ class ScoutService:
                 gameflow = self.lcu.request("GET", "/lol-gameflow/v1/session") or {}
                 gdata = gameflow.get("gameData") or {}
                 game_id = gdata.get("gameId") or 999999
-                self._last_game_mode = str(
-                    (gdata.get("queue") or {}).get("gameMode")
-                    or (gdata.get("map") or {}).get("gameMode")
-                    or ""
-                ).upper()
+                mode = self._mode_from_gameflow(gameflow)
+                # El juego (puerto 2999) también dice el mapa: confirma ARAM aunque el cliente no lo diga
+                self._last_game_mode = mode if mode in ("ARAM", "CHERRY") else (self._live_game_mode() or mode)
+                self._last_game_variant = self._variant_from_gameflow(gameflow)
         if not entries:
             entries, game_id = self._roster_from_gameflow(lcu_puuid)
-        if self._last_game_mode not in ("ARAM", "CHERRY"):
+        if self._last_game_mode in ("ARAM", "CHERRY"):
+            for e in entries:
+                e["position"] = ""
+        else:
             self._infer_missing_positions(entries, "position")
         return entries, game_id
 
     def _lane_pickrate(self, champion: str, lane: str) -> float:
         if self._lane_pickrates is None:
-            self._lane_pickrates = {}
+            # Se arma aparte y se publica entero: otro hilo (el veredicto, el banner) nunca ve las líneas a medias
+            rates: Dict[str, Dict[str, float]] = {}
             for name in LANES:
                 try:
                     tier = self.lolalytics.get_tierlist(name)
-                    self._lane_pickrates[name] = {c["name"]: c.get("pickrate") or 0.0 for c in tier.get("champions", [])}
+                    rates[name] = {c["name"]: c.get("pickrate") or 0.0 for c in tier.get("champions", [])}
                 except Exception as e:
                     log.warning("Sin pickrates de %s para deducir posiciones: %s", name, e)
+            self._lane_pickrates = rates
         return self._lane_pickrates.get(lane, {}).get(champion, 0.0)
 
     def _infer_missing_positions(self, players: List[Dict[str, Any]], key: str) -> None:
@@ -522,6 +583,8 @@ class ScoutService:
         - Si las posiciones reales confirman las que se habían deducido, limpia position_inferred=False
           para que la estrategia automática no quede esperando 90 s sin motivo.
         """
+        if data.get("game_mode") in ("ARAM", "CHERRY"):
+            return None
         live_entries = self._roster_from_live_client(None)
         real_by_team: Dict[Tuple[bool, int], str] = {}
         real_by_champ: Dict[int, str] = {}
@@ -578,19 +641,29 @@ class ScoutService:
 
         me_info = self.lcu.get_current_summoner()
 
+        account = (me_info or {}).get("puuid")
+        account_key = sha256(account.encode()).hexdigest() if account else None
         entries, game_id = self._resolve_in_game_roster(me_info)
         if entries:
             # No re-analizar la misma partida en cada refresco
-            if not force and game_id and game_id == self._cached_game_id and self._cached_game_data is not None:
+            cached = self._cached_game_data or {}
+            previous_size = len(cached.get("allies") or []) + len(cached.get("enemies") or [])
+            if (not force and game_id and game_id == self._cached_game_id and cached
+                    and account_key == cached.get("account_key") and len(entries) <= previous_size
+                    and (cached.get("game_mode") not in ("CLASSIC", "", None) or
+                         (previous_size >= 10 and all(p.get("champion_name") for side in ("allies", "enemies")
+                                                      for p in cached.get(side) or [])))):
                 cached = self._cached_game_data
                 if any(p.get("position_inferred") for p in (cached.get("allies") or []) + (cached.get("enemies") or [])):
                     refreshed = self._refresh_positions(cached)
                     if refreshed:
-                        self._cached_game_data = refreshed
+                        self._cached_game_data = {**refreshed, "game_id": cached.get("game_id"), "account_key": account_key}
                 return self._cached_game_data
             allies, enemies = self._scout_roster(entries)
             if allies:
                 result = self._build_in_game_result(allies, enemies)
+                result["account_key"] = account_key
+                result["game_id"] = game_id if game_id not in (999998, 999999) else None
                 self._cached_game_id = game_id
                 self._cached_game_data = result
                 return result
@@ -599,7 +672,7 @@ class ScoutService:
         self._cached_game_data = None
         session = self.lcu.get_champ_select_session()
         if session:
-            return self._build_champ_select_result(session)
+            return {**self._build_champ_select_result(session), "account_key": account_key}
 
         return {"status": "idle", "phase_name": "Esperando partida", "allies": [], "enemies": []}
 
@@ -611,8 +684,11 @@ class ScoutService:
             rival = next((e for e in enemies if e.get("assigned_position") == me["assigned_position"]), None)
             if rival and rival.get("champion_name"):
                 try:
-                    direct_matchup = self.lolalytics.get_matchup_analysis(
+                    analysis = self.lolalytics.get_matchup_analysis(
                         me["champion_name"], rival["champion_name"], me["assigned_position"])
+                    if analysis:
+                        # Copia: el análisis puede venir de la caché de Lolalytics
+                        direct_matchup = {**analysis, "rival_inferred": bool(rival.get("position_inferred"))}
                 except Exception as e:
                     log.warning("No se pudo obtener el matchup de línea: %s", e)
 
@@ -621,6 +697,7 @@ class ScoutService:
             "status": "in_game",
             "phase_name": "En Partida / Pantalla de Carga",
             "game_mode": game_mode,
+            "game_variant": getattr(self, "_last_game_variant", "") or "",
             "allies": allies,
             "enemies": enemies,
             "direct_matchup": direct_matchup,
@@ -652,10 +729,14 @@ class ScoutService:
         entries: List[Dict[str, Any]] = []
         anonymous: List[Tuple[int, Dict[str, Any]]] = []
         dd = get_ddragon()
+        game_mode = "ARAM" if session.get("benchEnabled") else self._mode_from_gameflow(
+            self.lcu.request("GET", "/lol-gameflow/v1/session")
+        )
+        no_lanes = game_mode in ("ARAM", "CHERRY")
 
         for idx, p in enumerate(session.get("myTeam", [])):
             is_me = p.get("cellId") == my_cell_id
-            role = normalize_lane(p.get("assignedPosition")) or ""
+            role = "" if no_lanes else (normalize_lane(p.get("assignedPosition")) or "")
             champ_id = p.get("championId") or p.get("championPickIntent") or 0
             champ_name = self.lcu.get_champion_name(champ_id) or "Eligiendo..."
             # championId solo se rellena al fijar; mientras tanto es el campeón en hover (championPickIntent)
@@ -691,21 +772,29 @@ class ScoutService:
 
         direct_matchup = counter_suggestions = None
         me = next((p for p in allies if p.get("is_me")), None)
-        if me and enemy_picks:
+        my_role = normalize_lane(me.get("assigned_position")) if me and not no_lanes else None
+        # En la selección el cliente no dice en qué línea va cada rival: tu rival de línea se deduce por los
+        # campeones que eligieron (como en el asesor de picks). Si todavía no eligió, no hay banner.
+        lane_rival = find_lane_opponent(enemy_picks, my_role, self._lane_pickrate) if my_role and enemy_picks else None
+        if lane_rival:
+            rival = lane_rival["champion"]
             my_champ = me.get("champion_name")
-            my_role = me.get("assigned_position") or None
             try:
                 if my_champ and my_champ != "Eligiendo...":
-                    direct_matchup = self.lolalytics.get_matchup_analysis(my_champ, enemy_picks[0], my_role)
+                    analysis = self.lolalytics.get_matchup_analysis(my_champ, rival, my_role)
+                    if analysis:
+                        direct_matchup = {**analysis, "rival_inferred": True}
                 else:
-                    counter_suggestions = {"enemy_champion": enemy_picks[0],
-                                           "counters": self._counter_suggestions(enemy_picks[0], my_role)}
+                    counter_suggestions = {"enemy_champion": rival, "rival_inferred": True,
+                                           "counters": self._counter_suggestions(rival, my_role)}
             except Exception as e:
                 log.warning("No se pudo obtener matchup/counters en champ select: %s", e)
 
         return {
             "status": "champ_select",
+            "game_id": session.get("gameId"),
             "phase_name": "Selección de Campeones",
+            "game_mode": game_mode,
             "has_anonymous": has_anonymous,
             "allies": allies,
             "enemies": [{"name": "Rival", "champion_name": c, "rank": {"tier": "ANONIMO", "division": "", "lp": 0, "winrate": 0.0},

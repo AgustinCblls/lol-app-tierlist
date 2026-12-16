@@ -1,6 +1,4 @@
 import json
-import threading
-import time
 from types import SimpleNamespace
 
 import anthropic
@@ -51,7 +49,7 @@ def fake_response(plan=None, stop_reason="end_turn"):
 
 @pytest.fixture
 def service(monkeypatch):
-    monkeypatch.setattr(game_plan, "get_setting", lambda key, default=None: "sk-ant-test" if key == "anthropic_api_key" else default)
+    settings(monkeypatch, anthropic_api_key="sk-ant-test", claude_model="claude-opus-5-5")
     svc = GamePlanService()
     messages = FakeMessages(fake_response())
     monkeypatch.setattr(svc, "_get_client", lambda provider: SimpleNamespace(beta=SimpleNamespace(messages=messages)))
@@ -137,6 +135,13 @@ def test_api_errors_map_to_messages(service):
 
 def settings(monkeypatch, **values):
     monkeypatch.setattr(game_plan, "get_setting", lambda key, default=None: values.get(key, default))
+
+
+def test_haiku_only_when_no_model_is_selected(monkeypatch):
+    settings(monkeypatch, anthropic_api_key="sk-ant-test")
+    assert GamePlanService.model_for("claude") == "claude-haiku-5-5"
+    settings(monkeypatch, claude_model="claude-sonnet-5-5")
+    assert GamePlanService.model_for("claude") == "claude-sonnet-5-5"
 
 
 def test_provider_selection(monkeypatch):
@@ -410,9 +415,9 @@ def test_effort_per_task_and_no_fallback_for_haiku(monkeypatch):
     assert svc.get_plan(scout())["status"] == "ok"
     call = fake.calls[0]
     assert call["model"] == "claude-haiku-5-5"
-    assert call["output_config"]["effort"] == "medium"          # la estrategia razona más
+    assert call["output_config"]["effort"] == "low"
     assert "fallbacks" not in call and "betas" not in call       # Haiku no tiene modelo de respaldo
-    assert "thinking" not in call                                # la estrategia razona (adaptativo)
+    assert call["thinking"] == {"type": "disabled"}
 
     fake.response = claude_text({"summary": "s", "meta": [], "pool": [], "best": {"champion": "Zed", "reason": "r"}},
                                 model="claude-haiku-5-5")
@@ -425,6 +430,7 @@ def test_effort_per_task_and_no_fallback_for_haiku(monkeypatch):
     fake.response = fake_response()
     svc.get_plan(scout(), force=True)
     assert fake.calls[2]["output_config"]["effort"] == "high"
+    assert "thinking" not in fake.calls[2]
 
 
 PICKS_ADVICE = {"meta": [{"champion": "Zed", "winrate": 51.0}], "my_role": "middle"}
@@ -446,10 +452,11 @@ def haiku_service(monkeypatch, fake, **settings_values):
     ("picks", "claude-sonnet-5-5", "low", {"type": "between_tools"}),  # Sonnet 5.5 rechaza «disabled»
     ("picks", "claude-opus-5-5", "low", None),                      # Opus 5.5 no permite apagarlo
     ("picks", "claude-modelo-propio", "low", None),
-    ("draft", "claude-haiku-5-5", "low", None),
+    ("draft", "claude-haiku-5-5", "low", {"type": "disabled"}),
+    ("plan", "claude-haiku-5-5", "low", {"type": "disabled"}),
     ("plan", "claude-haiku-5-5", "medium", None),
 ])
-def test_thinking_off_only_for_picks_and_models_that_allow_it(task, model, effort, expected):
+def test_thinking_off_depends_on_task_effort_and_model(task, model, effort, expected):
     assert GamePlanService.claude_thinking(task, model, effort) == expected
 
 
@@ -471,63 +478,19 @@ def test_picks_retry_with_thinking_if_the_model_rejects_turning_it_off(monkeypat
     assert [("thinking" in c) for c in fake.calls] == [True, False]
 
 
-def test_slow_picks_get_a_second_attempt_in_parallel(monkeypatch):
-    monkeypatch.setitem(game_plan.TASK_HEDGE_SECONDS, "picks", 0.05)
-    release = threading.Event()
+def test_picks_send_one_request_on_calling_thread(monkeypatch):
+    import threading
+    caller = threading.current_thread()
 
-    class FirstAttemptStalls(FakeMessages):
+    class SingleRequest(FakeMessages):
         def create(self, **kwargs):
-            self.calls.append(kwargs)
-            if len(self.calls) == 1:
-                release.wait(5)            # la primera se queda colgada en el servidor
-            return self.response
+            assert threading.current_thread() is caller
+            return super().create(**kwargs)
 
-    fake = FirstAttemptStalls(claude_text(PICKS_ANSWER, model="claude-haiku-5-5"))
-    started = time.time()
-    picks = haiku_service(monkeypatch, fake).suggest_picks(PICKS_ADVICE)
-    release.set()
-    assert picks["status"] == "ok" and picks["best"]["champion"] == "Zed"
-    assert len(fake.calls) == 2 and time.time() - started < 2
-    assert fake.calls[0] == fake.calls[1]                     # el segundo intento es la misma consulta
-
-
-def test_hedge_returns_fast_errors_and_waits_for_the_other_attempt():
-    hedged = GamePlanService._hedged
-
-    # Un error rápido (key inválida...) no lanza un segundo intento
-    calls = []
-
-    def fails_fast():
-        calls.append(1)
-        raise ValueError("bad key")
-
-    with pytest.raises(ValueError):
-        hedged(fails_fast, 1.0, "picks")
-    assert len(calls) == 1
-
-    # Si el primero en terminar falla, vale el otro intento
-    order = []
-
-    def first_fails_then_second_answers():
-        order.append(len(order))
-        if order[-1] == 0:
-            time.sleep(0.15)
-            raise ConnectionError("cortada")
-        time.sleep(0.25)
-        return "ok"
-
-    assert hedged(first_fails_then_second_answers, 0.05, "picks") == "ok" and len(order) == 2
-
-    # Si fallan los dos, se devuelve el error
-    def always_fails():
-        time.sleep(0.1)
-        raise ConnectionError("sin conexión")
-
-    with pytest.raises(ConnectionError):
-        hedged(always_fails, 0.05, "picks")
-
-    # Sin plazo (la estrategia y el veredicto): una sola llamada, en el mismo hilo
-    assert hedged(lambda: threading.current_thread().name, None, "plan") == threading.current_thread().name
+    fake = SingleRequest(claude_text(PICKS_ANSWER, model="claude-haiku-5-5"))
+    assert haiku_service(monkeypatch, fake).suggest_picks(PICKS_ADVICE)["status"] == "ok"
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["system"][0]["cache_control"] == {"type": "ephemeral"}
 
 
 def test_gemini_thinking_level_per_task(gemini_service):
@@ -610,7 +573,7 @@ def test_custom_model_from_config_is_listed(monkeypatch):
 
 
 def test_schemas_put_the_conclusion_last():
-    assert list(game_plan.PLAN_SCHEMA["properties"]) == ["plan", "timeline", "power", "items", "summary", "headline"]
+    assert list(game_plan.PLAN_SCHEMA["properties"]) == ["timeline", "power", "items", "priority", "summary"]
     assert list(game_plan.PICKS_SCHEMA["properties"]) == ["summary", "meta", "pool", "best"]
     assert list(game_plan.DRAFT_SCHEMA["properties"]) == ["lanes", "synergies", "power_curve", "danger",
                                                           "win_condition", "headline", "runes"]
@@ -628,7 +591,7 @@ def test_each_answer_is_saved_in_the_ai_history(service, tmp_path):
     assert len(entries) == 1
     entry = entries[0]
     assert entry["kind"] == "plan" and entry["champion"] == "Lux" and entry["model"] == "claude-opus-5-5"
-    assert entry["effort"] == "medium" and entry["prompt_version"] == game_plan.PROMPT_VERSION
+    assert entry["effort"] == "low" and entry["prompt_version"] == game_plan.PROMPT_VERSION
     assert entry["result"] is None and entry["headline"] == "Juega alrededor de Jinx."
     assert "thinking" not in entry               # la estrategia se pide con el razonamiento del modelo
 
@@ -688,12 +651,12 @@ def test_known_format_is_saved_without_network(monkeypatch):
     assert GamePlanService().save_key("formato-raro-" + "x" * 30)["ok"] is False
 
 
-def test_claude_request_enables_ephemeral_prompt_caching(service):
+def test_plan_avoids_short_lived_cache_writes(service):
     assert service.get_plan(scout())["status"] == "ok"
     system_blocks = service.fake.calls[0]["system"]
     assert isinstance(system_blocks, list) and len(system_blocks) == 1
     assert system_blocks[0]["type"] == "text"
-    assert system_blocks[0]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in system_blocks[0]
     assert "League of Legends" in system_blocks[0]["text"]
 
 
@@ -726,5 +689,190 @@ def test_aram_mode_adds_context_to_prompt_and_differentiates_cache_key(service):
     ctx_aram = service.build_context(s_aram)
     assert service.cache_key(ctx_aram) != service.cache_key(ctx_sr)
     prompt_aram = service.format_prompt(ctx_aram)
-    assert "ARAM" in prompt_aram and "sin jungla" in prompt_aram
+    assert "ARAM" in prompt_aram and "world atlas" in prompt_aram.lower()
+    assert "TÚ: Lux en ARAM" in prompt_aram
     assert "ARAM" not in service.format_prompt(ctx_sr)
+
+
+def test_aram_strips_support_role_and_blocks_world_atlas_and_quest_items(fake_ddragon):
+    # Añadimos World Atlas (400g) y Zaz'Zak's Realmspike (mejora de misión de support) al Data Dragon de prueba
+    fake_ddragon._data["items"][3865] = {
+        "name": "World Atlas", "gold": 400, "purchasable": True, "sr": True,
+        "starter": True, "complete": False, "boots": False, "tags": ["GoldPer"],
+        "recipe": [], "quest": False, "antiheal": False,
+    }
+    fake_ddragon._data["items"][3871] = {
+        "name": "Zaz'Zak's Realmspike", "gold": 400, "purchasable": True, "sr": True,
+        "starter": False, "complete": True, "boots": False, "tags": ["SpellDamage", "GoldPer"],
+        "recipe": [], "quest": True, "antiheal": False,
+    }
+    # Incluso si scout trajera un rol "support" filtrado, build_context en ARAM lo limpia
+    s_aram = {**scout(my_champ="Lux", my_role="support"), "game_mode": "ARAM"}
+    ctx = GamePlanService.build_context(s_aram)
+    assert ctx["me"]["role"] == ""
+    assert all(p["role"] == "" for p in ctx["allies"] + ctx["enemies"])
+
+    # En ARAM, los ítems de misión de support quedan bloqueados aunque estuvieran en el pool de Lolalytics
+    assert GamePlanService.item_fits(3871, ctx["me"], pool={3871}, game_mode="ARAM") is False
+    assert GamePlanService.item_fits(3865, ctx["me"], pool={3865}, game_mode="ARAM") is False
+    # En la Grieta como support sí siguen permitidos
+    assert GamePlanService.item_fits(3871, {"champion": "Lux", "role": "support", "damage": "ap"}, game_mode="CLASSIC") is True
+
+    # _resolve_starting en ARAM rechaza World Atlas y acepta inicio con presupuesto de 1400g
+    assert GamePlanService._resolve_starting(["World Atlas"], game_mode="ARAM") is None
+    raw_items = {
+        "starting": ["World Atlas"],
+        "build_order": [{"name": "Zaz'Zak's Realmspike", "reason": "soporte"},
+                        {"name": "Zhonya's Hourglass", "reason": "contra Zed"}],
+        "situational": [],
+        "skills": {"order": "Q > E > W", "reason": "poke"},
+    }
+    resolved = GamePlanService.resolve_items(raw_items, base=None, enemies=ctx["enemies"], me=ctx["me"], game_mode="ARAM")
+    assert all(i["id"] != 3871 for i in resolved["core"])
+    assert resolved["starting"] is None
+
+
+def test_aram_starts_from_the_lolalytics_aram_build_and_mentions_mayhem():
+    sr_roles = []
+    aram_build = {"aram": True, "most_popular": {
+        "items": {"starting": [{"name": "Lost Chapter"}], "core": [{"name": "Luden's Echo"}], "situational": []},
+        "skills": {}}}
+    svc = GamePlanService(build_provider=lambda champ, role: sr_roles.append(role) or {},
+                          aram_build_provider=lambda champ: aram_build)
+    ctx = GamePlanService.build_context({**scout(my_champ="Lux"), "game_mode": "ARAM", "game_variant": "MAYHEM"})
+    base = svc._base_build(ctx)
+    assert base["aram"] is True and base["starting"] == ["Lost Chapter"] and base["core"] == ["Luden's Echo"]
+    assert sr_roles == []          # la de la Grieta (para Lux, la de support con World Atlas) ni se pide
+    prompt = GamePlanService.format_prompt({**ctx, "base_build": base})
+    assert "Build base de Lolalytics en ARAM para Lux" in prompt and "ARAM: Mayhem" in prompt
+
+    # Sin build de ARAM en Lolalytics se usa la de la Grieta (con los filtros de ARAM)
+    failing = GamePlanService(build_provider=lambda champ, role: sr_roles.append(role) or {},
+                              aram_build_provider=lambda champ: 1 / 0)
+    assert failing._base_build(ctx)["aram"] is False and sr_roles == [None]
+
+    # En la Grieta, ni la build de ARAM ni el aviso de Mayhem
+    sr_ctx = GamePlanService.build_context({**scout(my_champ="Lux"), "game_variant": "MAYHEM"})
+    assert sr_ctx["game_variant"] == "" and svc._base_build(sr_ctx)["aram"] is False and sr_roles[-1] == "jungle"
+    assert "Mayhem" not in GamePlanService.format_prompt(sr_ctx)
+
+
+def test_prompt_says_when_the_matchup_rival_was_deduced():
+    s = scout("champ_select")
+    s["direct_matchup"] = {**s["direct_matchup"], "rival_inferred": True}
+    prompt = GamePlanService.format_prompt(GamePlanService.build_context(s))
+    assert "Matchup según Lolalytics contra Zed (rival de línea deducido por su campeón, sin confirmar): 48.5%" in prompt
+    assert "deducido por su campeón" not in GamePlanService.format_prompt(GamePlanService.build_context(scout()))
+    # En partida ya lo dice la línea del rival directo: no se repite
+    s_game = scout(my_role="middle")
+    s_game["direct_matchup"] = {**s_game["direct_matchup"], "rival_inferred": True}
+    s_game["enemies"][0]["position_inferred"] = True
+    prompt_game = GamePlanService.format_prompt(GamePlanService.build_context(s_game))
+    assert "Rival directo de línea: Zed (posición deducida, sin confirmar)." in prompt_game
+    assert "deducido por su campeón" not in prompt_game
+
+
+def test_compact_plan_creates_classic_view_locally(service):
+    data = {"timeline": [{"phase": p, "text": "Consejo " + p, "edge": "even"}
+                         for p in game_plan.TIMELINE_PHASES],
+            "summary": {"do": "Acción", "avoid": "Peligro", "goal": "Objetivo"},
+            "items": {}, "power": {}}
+    service.fake.response.content[-1].text = json.dumps(data)
+    result = service.get_plan(scout())
+    assert result["headline"] == "Objetivo"
+    assert [i["kind"] for i in result["plan"]] == ["route", "rival", "objectives", "teamfight", "alert"]
+    assert len(service.fake.calls) == 1
+    assert "plan" not in service.fake.calls[0]["output_config"]["format"]["schema"]["properties"]
+
+
+def test_draft_to_loading_requires_same_game_teams_and_opponent(service):
+    draft = scout("champ_select", my_role="middle", enemies=("Zed", "Ashe", "Malphite", "Vi", "Nami"))
+    draft["allies"] += [player("Wukong", "jungle"), player("Ornn", "top"), player("Lulu", "support")]
+    draft["game_id"] = 777
+    assert service.get_plan(draft, force=True)["status"] == "ok"
+    assert service.get_plan(draft)["cached"]
+    game = {**draft, "status": "in_game",
+            "enemies": [player(p["champion_name"], role) for p, role in
+                        zip(draft["enemies"], ["middle", "bottom", "top", "jungle", "support"])]}
+    assert service.get_plan(game)["cached"] and len(service.fake.calls) == 1
+    assert not service.get_plan({**game, "game_id": 888})["cached"]
+    swapped = [player("Zed", "top"), player("Ashe", "bottom"), player("Malphite", "middle"), *game["enemies"][3:]]
+    assert not service.get_plan({**game, "enemies": swapped})["cached"]
+    assert not service.get_plan({**game, "enemies": game["enemies"][:-1]})["cached"]
+    assert not service.get_plan(game, force=True)["cached"]
+    assert len(service.fake.calls) == 5
+
+
+def test_kit_detail_follows_matchup_and_bot_partner(service):
+    ctx = service.build_context(scout(my_role="support"))
+    ctx["kits"] = {champ: {"spells": [{"key": "Q", "name": "Normal"}, {"key": "R", "name": "Ulti"}]}
+                   for champ in ["Lux", "Zed", "Jinx", "Malphite"]}
+    prompt = service.format_prompt(ctx)
+    for champ in ("Lux", "Zed", "Jinx"):
+        assert f"- {champ}: Q Normal" in prompt
+    assert "- Malphite: R Ulti" in prompt and "- Malphite: Q" not in prompt
+
+
+def test_tactical_plan_same_call_account_scoped_and_local_review(service, monkeypatch):
+    data = {"summary": {"do": "Protegé a Zyra.", "avoid": "Esquivá el control.", "goal": "Jugar con Varus."},
+            "timeline": [{"phase": "0-3", "edge": "ally", "text": "Empezá en mid. Usá R."}],
+            "power": {"ally": {"early": 2, "mid": 4, "late": 3}, "enemy": {"early": 4, "mid": 2, "late": 3}},
+            "priority": {"ally": "Zyra", "threat": "Varus"}}
+    service.fake.response.content[1].text = json.dumps(data)
+    monkeypatch.setattr(service, "_kits", lambda *args: {})
+    s = dict(status="in_game", game_id=80, game_mode="CLASSIC", account_key="local-account-key",
+             allies=[player("Janna", "support", is_me=True), player("Varus", "bottom")],
+             enemies=[player("Zyra", "support"), player("Shaco", "jungle")], personal_context="4 partidas en el rol")
+    plan = service.get_plan(s)
+    assert plan["status"] == "ok" and plan["filtered"]
+    assert plan["priorities"][0]["champion"] == "Varus" and "Varus" in plan["summary"]["do"]
+    assert plan["timeline"][0]["edge"] == "enemy" and "bot con Varus" in plan["plan"][0]["text"]
+    assert service.get_plan(s)["cached"] and len(service.fake.calls) == 1
+    sent = str(service.fake.calls[0]["messages"])
+    assert "4 partidas en el rol" in sent and "local-account-key" not in sent
+    assert not service.get_plan(dict(s, account_key="other", personal_context=""))["cached"]
+
+
+def test_all_roles_each_phase_keeps_team_advice_separate_from_support(service, monkeypatch):
+    monkeypatch.setattr(service, "_kits", lambda *args: {})
+    allies = ["Sion", "Master Yi", "Ahri", "Varus", "Janna"]
+    enemies = ["Mordekaiser", "Lee Sin", "Rek'Sai", "Vel'Koz", "Milio"]
+    roles = ["top", "jungle", "mid", "adc", "utility"]
+    game = dict(status="in_game", game_id=73, game_mode="CLASSIC",
+                allies=[player(n, r, is_me=n == "Janna") for n, r in zip(allies, roles)],
+                enemies=[player(n, r) for n, r in zip(enemies, roles)])
+    data = dict(summary=dict(do="Escudá a Varus.", avoid="No te aísles.", goal="Jugar agrupados."),
+                timeline=[dict(phase=p, team="Ahri empieza en mid y puede ayudar a Master Yi.", text="Empezá en bot con Varus.",
+                               edge="even", lanes={lane: dict(edge="enemy", text="Cede si pierde la oleada.")
+                                                  for lane in game_plan.LANES}) for p in game_plan.TIMELINE_PHASES],
+                power=dict(ally=dict(early=4, mid=3, late=2), enemy=dict(early=2, mid=3, late=4)))
+    service.fake.response.content[1].text = json.dumps(data)
+    result = service.get_plan(game)
+    assert result["status"] == "ok"
+    assert [step["edge"] for step in result["timeline"]] == ["ally", "ally", "even", "enemy"]
+    assert all(len(step["lanes"]) == 5 and step["lanes"]["top"]["edge"] == "enemy" for step in result["timeline"])
+    assert result["timeline"][0]["team"].startswith("Ahri") and "Varus" in result["timeline"][0]["text"]
+    assert result["matchups"]["bottom"]["enemy"] == "Vel'Koz"
+    assert service.get_plan(game)["cached"] and len(service.fake.calls) == 1
+    request = service.fake.calls[0]
+    assert "middle: Ahri vs Rek'Sai" in request["messages"][0]["content"]
+    assert "CADA fase" in request["system"][0]["text"]
+    props = request["output_config"]["format"]["schema"]["properties"]["timeline"]["items"]
+    assert {"text", "team", "lanes"} <= set(props["required"])
+    assert props["properties"]["lanes"]["required"] == list(game_plan.LANES)
+
+
+@pytest.mark.parametrize("mode", ["ARAM", "CHERRY"])
+def test_non_rift_has_team_read_but_never_requests_five_duels(service, mode):
+    service.get_plan(dict(scout(), game_mode=mode))
+    request = service.fake.calls[0]
+    fields = request["output_config"]["format"]["schema"]["properties"]["timeline"]["items"]["properties"]
+    assert "team" in fields and "lanes" not in fields
+    assert "Duelos actuales" not in request["messages"][0]["content"]
+
+
+def test_clean_forecast_keeps_valid_cells_and_drops_invalid_edges():
+    step = GamePlanService.clean_timeline([dict(phase="3-14", text="Acción", team="Lectura",
+                    lanes={"top": dict(edge="ally", text="Presión"), "support": dict(edge="unknown", text=""),
+                           "jungle": None, "middle": dict(edge="no", text="Inválido"), "other": {}})])[0]
+    assert step["lanes"] == {"top": {"edge": "ally", "text": "Presión"}}

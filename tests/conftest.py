@@ -55,6 +55,7 @@ FAKE_DDRAGON = {
 @pytest.fixture(autouse=True)
 def fake_ddragon(tmp_path, monkeypatch):
     """Data Dragon con datos fijos y sin red (get_ddragon no lanza la descarga en segundo plano)."""
+    monkeypatch.setattr(config.vault, "AVAILABLE", False)  # Nunca escribir en el almacén real en pruebas
     dd = ddragon.DataDragon(cache_dir=str(tmp_path / "ddragon"))
     dd._set_data(FAKE_DDRAGON)
     # Las habilidades de los campeones no se descargan: los tests que las usan ponen las suyas
